@@ -901,7 +901,7 @@ impl Session {
 
         // 事件源只有 WebSocket。`ws_run` 为 None 表示此刻没有长连接
         // （休眠断开了、或者服务端没有 DO），这时收不到任何事件。
-        let mut ws_run: Option<WsRun> = None;
+        let mut ws_run: Option<WsRun> = Some(start_ws(&client, &identity, cursor));
         // 到点再试长连接（只在"服务端没有 DO"和休眠唤醒后用）
         let mut ws_retry_at: Option<Instant> = None;
         // 断开起始时刻：断超过一分钟才需要补一次全量注册
@@ -916,14 +916,13 @@ impl Session {
         // 休眠起始时刻：满 60 秒断长连接
         let mut sleeping_since: Option<Instant> = None;
 
+        // 事件源只有长连接，所以无条件起一条。
         if ws_mode.wants_ws() {
-            ws_run = Some(start_ws(&client, &identity, cursor));
             self.notify
                 .say("· 信令走 WebSocket 长连接（事件由服务端推送）");
         } else {
             // 旧配置写了 signal.transport = poll。v2 没有轮询了，
-            // 硬按长连接跑，但要说清楚这不是它要的行为。
-            ws_run = Some(start_ws(&client, &identity, cursor));
+            // 仍然按长连接跑，但要说清楚这不是它要的行为。
             self.notify.say(
                 "⚠ 配置里写的是轮询（signal.transport = poll），但协议 v2 起事件只能由长连接推送",
             );
