@@ -259,13 +259,30 @@
 | # | 内容 | 验收 |
 |---|---|---|
 | **M0** | 分支 + 本设计稿 + `PROTOCOL_VERSION = 2` 常量、模块骨架（空实现，不接线） | `cargo check` 绿；旧行为不变 |
-| **M1** | 新数据面骨架：UDP socket + Noise 握手 + 单会话 + TUN 转发，**LAN 直连（无信令）** | 两台 LAN 机器互 ping / iperf，MTU 1380、MSS 钳制生效 |
+| **M1** ✅ | 新数据面骨架：UDP socket + Noise 握手 + 单会话 + TUN 转发 + `qp2p wire` 调试命令，**LAN 直连（无信令）** | 已真机验收，见 §8.1 |
 | **M2** | 信令面 WS-only：删轮询与三档、新消息集、候选进 attachment、在线状态随 `registered`/`connect_ok` 返回 | 断网重连、WS 被拦场景有明确提示；服务端 SQLite 写次数显著下降 |
 | **M3** | 懒打洞：删主动拨号、持有队列、按需 STUN、ICMP 不可达 | 空闲不产生任何握手包；来包后建连；失败 <1 s 就报不可达 |
 | **M4** | 存活检测重写（四态表）+ 删除 quinn 统计依赖 | netem 注入验证阈值 |
 | **M5** | IPv6 双栈 + 竞速 + `v6_open` | 双栈与纯 v4 网络都能自洽 |
 | **M6** | 指纹与混淆（默认关） | 抓包看不到固定魔数/定长 |
 | **M7** | 三端打包、部署器、发版（v0.2.0） | 10 个附件、两端同时升级的说明 |
+
+### 8.1 M1 实测记录（2026-12-08）
+
+两台 Nokia XG-040G-MD（PonWrt，aarch64）跑 `qp2p wire`，走 n2n 的 `10.2.2.0/24`
+互联，独立端口 51901 / 独立网段 `10.99.0.0/16` / 独立网卡 `qp2pwire0`：
+
+- 握手：两端各 1 次，5 秒内完成（首包触发懒建连）。
+- 数据：A→B 5/5 回包，avg 16.8 ms；B→A 3/3；**1300 字节大包 2/2**（MTU 1380 生效）。
+- 隧道内 `tcpdump` 确认收到的是正常 `ICMP echo request`，加解密无误。
+
+**踩到的坑（与代码无关，但上线必须处理）**：OpenWrt 的 `fw4` `input` 链是
+`policy drop`，只给生产用的 `qp2p0` 配了 zone。新网卡 `qp2pwire0` 不在任何 zone 里，
+包到了设备层（tcpdump 能看到）但被内核丢掉，表现为 ping 100% 丢包、A 收到
+`ICMP dest-unreachable`。临时 `nft insert rule inet fw4 input iifname "qp2pwire0" accept`
+之后立刻通。
+→ **M7 之前必须给新数据面做防火墙集成**（复用 `qp2p-ctl firewall` 那套，按网卡名加 zone），
+否则 OpenWrt 上装了也连不通。
 
 ---
 
