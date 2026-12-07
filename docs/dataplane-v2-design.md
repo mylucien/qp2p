@@ -260,8 +260,8 @@
 |---|---|---|
 | **M0** | 分支 + 本设计稿 + `PROTOCOL_VERSION = 2` 常量、模块骨架（空实现，不接线） | `cargo check` 绿；旧行为不变 |
 | **M1** ✅ | 新数据面骨架：UDP socket + Noise 握手 + 单会话 + TUN 转发 + `qp2p wire` 调试命令，**LAN 直连（无信令）** | 已真机验收，见 §8.1 |
-| **M2** 🚧 | 信令面 WS-only：删轮询与三档、新消息集、候选进 attachment、在线状态随 `registered`/`connect_ok` 返回 | **服务端已完成**：候选进 attachment、`update`/`punch_info`、`connect` 当场返回 `online` 且去掉 `tls_fp`、稳态注册不写库；**客户端待改**（仍是轮询 + 三档） |
-| **M3** | 懒打洞：删主动拨号、持有队列、按需 STUN、ICMP 不可达 | 空闲不产生任何握手包；来包后建连；失败 <1 s 就报不可达 |
+| **M2** ✅ | 信令面 WS-only：删轮询与三档、新消息集、候选进 attachment、在线状态随 `registered`/`connect_ok` 返回 | 服务端：候选进 attachment、`update`/`punch_info`、`connect` 当场返回 `online` 且去掉 `tls_fp`、稳态注册不写库。客户端：三档轮询与 `SignalClient::events` 已删，长连接是唯一事件源，断了只提示「只能主动连、对端唤不醒」。真机冒烟 150/150，节流探针确认 DO 跑新代码 |
+| **M3** 🚧 | 懒打洞：删主动拨号、持有队列、按需 STUN、ICMP 不可达 | 已完成：`SharedRoutes` 可热更新、发不出去回 ICMP 主机不可达、`wire::dir` 对端目录（虚拟地址 ↔ 公钥/候选）。**待做**：把 `WirePeer` 接进会话替换 quinn `Engine`/`MeshLinks`（`dial_round`/`answer_punch`/`on_connected`/`renew` 一起删），STUN 必须在**隧道同一个 socket** 上做（不同端口学到的映射不能用） |
 | **M4** | 存活检测重写（四态表）+ 删除 quinn 统计依赖 | netem 注入验证阈值 |
 | **M5** | IPv6 双栈 + 竞速 + `v6_open` | 双栈与纯 v4 网络都能自洽 |
 | **M6** | 指纹与混淆（默认关） | 抓包看不到固定魔数/定长 |
