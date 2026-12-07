@@ -345,7 +345,9 @@ impl WirePeer {
             return Ok(Incoming::Ignored("握手已超时"));
         }
         let mac1_at = buf.len() - MAC1_LEN;
-        let expect = handshake::mac1_tag(&handshake::mac1_key(&entry.remote), &buf[..mac1_at]);
+        // mac1 永远按「这条消息的接收方」公钥派生；resp 的接收方是本机，
+        // 所以这里必须用我方公钥（不是对端的——对端是用我方公钥算的）。
+        let expect = handshake::mac1_tag(&handshake::mac1_key(self.keys.public()), &buf[..mac1_at]);
         if !handshake::mac1_eq(&expect, &buf[mac1_at..]) {
             return Ok(Incoming::Ignored("resp 的 mac1 不合法"));
         }
