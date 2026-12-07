@@ -7,7 +7,7 @@
 //! 时只改 [`WirePeer::recv`] / [`WirePeer::send_to`] 两处，会话与握手逻辑不动。
 
 use std::collections::{HashMap, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -89,6 +89,11 @@ pub struct WirePeer {
     hold: Mutex<HashMap<[u8; 32], Hold>>,
     /// 最近一次成功完成握手的对端（用于「重复 init 去重」）。
     recent: Mutex<HashMap<[u8; 32], Instant>>,
+    /// 等 STUN 响应的槽位，按 txid 索引。
+    ///
+    /// STUN 必须在**隧道这个 socket** 上做：另起一个端口学到的映射属于那个端口，
+    /// 拿去注册等于报错候选。所以收包循环要认出 STUN 响应并回填到这里。
+    stun_waiters: Mutex<HashMap<[u8; 12], tokio::sync::oneshot::Sender<SocketAddr>>>,
     sent_packets: AtomicU64,
     pub local_addr: SocketAddr,
 }
@@ -110,6 +115,7 @@ impl WirePeer {
             pending: Mutex::new(HashMap::new()),
             hold: Mutex::new(HashMap::new()),
             recent: Mutex::new(HashMap::new()),
+            stun_waiters: Mutex::new(HashMap::new()),
             sent_packets: AtomicU64::new(0),
             local_addr,
         }))
@@ -234,9 +240,60 @@ impl WirePeer {
     }
 
     /// 收一个包并处理。`pkt` 是原始报文缓冲，`out` 是解密后的内层包。
+    /// 在自己的 socket 上向几台 STUN 服务器各问一次，返回
+    /// `(服务器 IP, 观测到的公网映射)`，交给 [`crate::stun::classify`]。
+    ///
+    /// 只问一次、不等重传：启动时问一次够用，周期探测由上层按需再调。
+    pub async fn stun_probe(
+        &self,
+        servers: &[String],
+        timeout: Duration,
+    ) -> Vec<(IpAddr, SocketAddr)> {
+        let mut out = Vec::new();
+        for raw in servers.iter().take(4) {
+            let Ok(server) = raw.parse::<SocketAddr>() else {
+                continue;
+            };
+            let txid: [u8; 12] = {
+                use rand::RngCore;
+                let mut t = [0u8; 12];
+                rand::rngs::OsRng.fill_bytes(&mut t);
+                t
+            };
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.stun_waiters.lock().await.insert(txid, tx);
+            let req = crate::stun::build_binding_request(txid);
+            if self.send_to(&req, server).await.is_err() {
+                self.stun_waiters.lock().await.remove(&txid);
+                continue;
+            }
+            match tokio::time::timeout(timeout, rx).await {
+                Ok(Ok(mapped)) => out.push((server.ip(), mapped)),
+                _ => {
+                    self.stun_waiters.lock().await.remove(&txid);
+                }
+            }
+        }
+        out
+    }
+
     pub async fn recv(&self, pkt: &mut [u8], out: &mut [u8]) -> Result<Incoming> {
         let (n, src) = self.sock.recv_from(pkt).await.context("UDP 收包失败")?;
         let buf = pkt[..n].to_vec();
+
+        // STUN 响应先摘出来：它不在我们自己的帧格式里，掩码校验会直接判成噪声
+        if crate::stun::is_stun(&buf) {
+            if let Some(txid) = crate::stun::txid_of(&buf) {
+                let waiter = self.stun_waiters.lock().await.remove(&txid);
+                if let Some(tx) = waiter {
+                    if let Ok(mapped) = crate::stun::parse_binding_response(&buf) {
+                        let _ = tx.send(mapped);
+                    }
+                }
+            }
+            return Ok(Incoming::Ignored("STUN 响应"));
+        }
+
         let Some(kind) = header::get_type(&buf, self.mask) else {
             return Ok(Incoming::Ignored("类型不对（不是本网络，或只是噪声）"));
         };

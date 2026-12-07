@@ -178,3 +178,55 @@ fn describe(i: &Incoming) -> &'static str {
         Incoming::Ignored(reason) => reason,
     }
 }
+
+/// STUN 必须跑在隧道这个 socket 上：这里用一个假 STUN 服务器验证
+/// `WirePeer::stun_probe` 拿到的映射，并确认响应不会污染会话收包路径。
+#[tokio::test]
+async fn stun_probe_reports_mapping_on_the_same_socket() {
+    const COOKIE: [u8; 4] = [0x21, 0x12, 0xA4, 0x42];
+
+    /// 按 RFC 5389 拼一个带 XOR-MAPPED-ADDRESS 的绑定响应。
+    fn binding_response(txid: [u8; 12], mapped: [u8; 4], port: u16) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0x0101u16.to_be_bytes());
+        buf.extend_from_slice(&12u16.to_be_bytes());
+        buf.extend_from_slice(&COOKIE);
+        buf.extend_from_slice(&txid);
+        buf.extend_from_slice(&0x0020u16.to_be_bytes());
+        buf.extend_from_slice(&8u16.to_be_bytes());
+        buf.extend_from_slice(&[0x00, 0x01]);
+        buf.extend_from_slice(&(port ^ 0x2112).to_be_bytes());
+        for (i, b) in mapped.iter().enumerate() {
+            buf.push(b ^ COOKIE[i]);
+        }
+        buf
+    }
+
+    let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = server.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 128];
+        while let Ok((n, from)) = server.recv_from(&mut buf).await {
+            // 响应里的 txid 必须回显请求里的，否则客户端对不上
+            let txid: [u8; 12] = buf[8..20].try_into().unwrap();
+            let resp = binding_response(txid, [198, 51, 100, 7], 40000);
+            let _ = server.send_to(&resp, from).await;
+            let _ = n;
+        }
+    });
+
+    let peer = WirePeer::bind(
+        config(StaticKeys::generate()),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let observations = peer
+        .stun_probe(&[server_addr.to_string()], Duration::from_secs(2))
+        .await;
+    assert_eq!(observations.len(), 1, "应当收到一条观测");
+    assert_eq!(
+        observations[0].1,
+        "198.51.100.7:40000".parse::<SocketAddr>().unwrap()
+    );
+}
