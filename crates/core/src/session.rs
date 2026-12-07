@@ -992,7 +992,6 @@ impl Session {
                         items.push(item);
                     }
 
-                    let mut batch = Vec::new();
                     for item in items {
                         match item {
                             WsFeed::Event(event) => events.push(event),
@@ -1077,171 +1076,161 @@ impl Session {
                 }
             }
 
-            {
-                {
-                    for event in events {
-                        // WS 模式下 cursor 靠事件自带 seq 推进，重连时当 since 用
-                        if event.seq > cursor {
-                            cursor = event.seq;
-                        }
-                        match event.kind.as_str() {
-                            "punch_request" => {
-                                let Some(from) = event.str("from").and_then(NodeId::parse) else {
-                                    continue;
-                                };
-                                let addrs: Vec<SocketAddr> = event
-                                    .strings("candidates")
-                                    .iter()
-                                    .filter_map(|c| c.parse().ok())
-                                    .collect();
-                                // 2.2 起的 Worker 直接给虚拟地址；更早的版本没有这个字段，
-                                // 用和 Worker 一致的推导算法兜底
-                                let ip = event
-                                    .str("virtual_ip")
-                                    .and_then(|s| s.parse::<Ipv4Addr>().ok())
-                                    .or_else(|| {
-                                        net.map(|cidr| {
-                                            crate::identity::derive_virtual_ip(
-                                                &from,
-                                                cidr.base,
-                                                cidr.prefix,
-                                                0,
-                                            )
-                                        })
-                                    });
-                                let label =
-                                    event.str("from_name").unwrap_or("未知节点").to_string();
+            // cursor 靠事件自带 seq 推进，重连时当 since 用；服务端按它补发断线期间的事件
+            for event in events {
+                if event.seq > cursor {
+                    cursor = event.seq;
+                }
+                match event.kind.as_str() {
+                    "punch_request" => {
+                        let Some(from) = event.str("from").and_then(NodeId::parse) else {
+                            continue;
+                        };
+                        let addrs: Vec<SocketAddr> = event
+                            .strings("candidates")
+                            .iter()
+                            .filter_map(|c| c.parse().ok())
+                            .collect();
+                        // 2.2 起的 Worker 直接给虚拟地址；更早的版本没有这个字段，
+                        // 用和 Worker 一致的推导算法兜底
+                        let ip = event
+                            .str("virtual_ip")
+                            .and_then(|s| s.parse::<Ipv4Addr>().ok())
+                            .or_else(|| {
+                                net.map(|cidr| {
+                                    crate::identity::derive_virtual_ip(
+                                        &from,
+                                        cidr.base,
+                                        cidr.prefix,
+                                        0,
+                                    )
+                                })
+                            });
+                        let label = event.str("from_name").unwrap_or("未知节点").to_string();
 
-                                spawn_answer(
-                                    self.engine.clone(),
-                                    self.peers.clone(),
-                                    self.mesh.clone(),
-                                    self.notify.clone(),
-                                    self.answers.clone(),
-                                    self.punching.clone(),
-                                    node_id.to_string(),
-                                    from,
-                                    label,
-                                    ip,
-                                    addrs,
-                                    "punch_request",
-                                );
-                            }
-                            // 对端换了地址（按需 STUN 之后映射变了、v6 临时地址轮换）：
-                            // 记下新候选；没连上的话立刻按这批地址发探针，别等下一轮拨号
-                            // 再去撮合一次。已连着的就只记地址——它换端口说明它那边变了，
-                            // 那边会自己重新打洞，现在打断一条好链路没有意义。
-                            "punch_info" => {
-                                let Some(from) = event.str("from").and_then(NodeId::parse) else {
-                                    continue;
-                                };
-                                if from.to_string() == node_id.as_str() {
-                                    continue;
-                                }
-                                let addrs: Vec<SocketAddr> = event
-                                    .strings("candidates")
-                                    .iter()
-                                    .filter_map(|c| c.parse().ok())
-                                    .collect();
-                                if addrs.is_empty() {
-                                    continue;
-                                }
-                                let label = event.str("name").unwrap_or("未知节点").to_string();
-                                let connected = {
-                                    let mut table = self.peers.lock().await;
-                                    let state =
-                                        table.entry(from.to_string()).or_insert_with(|| {
-                                            PeerState::from_parts(
-                                                label.clone(),
-                                                None,
-                                                String::new(),
-                                            )
-                                        });
-                                    state.candidates = addrs.clone();
-                                    state.connected
-                                };
-                                if connected {
-                                    tracing::debug!(
-                                        "[session] {label} 换了候选地址，已连着就先不动这条链路"
-                                    );
-                                    continue;
-                                }
-                                spawn_answer(
-                                    self.engine.clone(),
-                                    self.peers.clone(),
-                                    self.mesh.clone(),
-                                    self.notify.clone(),
-                                    self.answers.clone(),
-                                    self.punching.clone(),
-                                    node_id.to_string(),
-                                    from,
-                                    label,
-                                    None,
-                                    addrs,
-                                    "punch_info",
-                                );
-                            }
-                            "peer_online" => {
-                                let Some(id) = event.str("node_id") else {
-                                    continue;
-                                };
-                                if id == node_id.as_str() {
-                                    continue;
-                                }
-                                let ip = event.str("virtual_ip").and_then(|s| s.parse().ok());
-                                let label = event.str("name").unwrap_or("").to_string();
-                                let nat = event.str("nat_type").unwrap_or("").to_string();
-                                let mut table = self.peers.lock().await;
-                                match table.get_mut(id) {
-                                    Some(state) => {
-                                        // 先看它原来是离线还是在线的：只有「真的从离线回来」
-                                        // 才值得清退避。一台端口频繁变化的设备每重连一次
-                                        // 就广播一次，以前每次都 mark_online 会把这个对端的
-                                        // attempts/fails/冷却永远清零，等于无限快速重拨。
-                                        let was_online = state.online;
-                                        if !label.is_empty() {
-                                            state.name = label;
-                                        }
-                                        if ip.is_some() {
-                                            state.virtual_ip = ip;
-                                        }
-                                        state.nat = nat;
-                                        if !was_online {
-                                            state.mark_online();
-                                            state.online_at = Some(Instant::now());
-                                        } else if state
-                                            .online_at
-                                            .is_none_or(|t| t.elapsed() >= ONLINE_EVT_GAP)
-                                        {
-                                            // 兜底：同一对端这么久没动过退避了，
-                                            // 就再给一次机会，防止它卡在冷却里出不来。
-                                            //
-                                            // 顺手把这段时间攒的失败与冷却清掉：服务端已经把
-                                            // 重复广播按 60 秒节流，能走到这里说明它是**隔了一阵
-                                            // 又主动报了一次到**（多半换了端口）。不清的话，
-                                            // 一台反复换端口的设备会一直卡在 5 分钟冷却里，
-                                            // 只能等冷却自然到期。这里最多 5 分钟清一次，
-                                            // 不会退化成「每次广播都无限重拨」。
-                                            state.attempts = 0;
-                                            state.fails = 0;
-                                            state.cool_until = None;
-                                            state.refused_until = None;
-                                            state.reported = false;
-                                            state.online_at = Some(Instant::now());
-                                        }
-                                    }
-                                    None => {
-                                        // 新认识的对端：一定是第一次上线
-                                        let mut state = PeerState::from_parts(label, ip, nat);
-                                        state.online_at = Some(Instant::now());
-                                        table.insert(id.to_string(), state);
-                                    }
-                                }
-                                drop(table);
-                            }
-                            _ => {}
-                        }
+                        spawn_answer(
+                            self.engine.clone(),
+                            self.peers.clone(),
+                            self.mesh.clone(),
+                            self.notify.clone(),
+                            self.answers.clone(),
+                            self.punching.clone(),
+                            node_id.to_string(),
+                            from,
+                            label,
+                            ip,
+                            addrs,
+                            "punch_request",
+                        );
                     }
+                    // 对端换了地址（按需 STUN 之后映射变了、v6 临时地址轮换）：
+                    // 记下新候选；没连上的话立刻按这批地址发探针，别等下一轮拨号
+                    // 再去撮合一次。已连着的就只记地址——它换端口说明它那边变了，
+                    // 那边会自己重新打洞，现在打断一条好链路没有意义。
+                    "punch_info" => {
+                        let Some(from) = event.str("from").and_then(NodeId::parse) else {
+                            continue;
+                        };
+                        if from.to_string() == node_id.as_str() {
+                            continue;
+                        }
+                        let addrs: Vec<SocketAddr> = event
+                            .strings("candidates")
+                            .iter()
+                            .filter_map(|c| c.parse().ok())
+                            .collect();
+                        if addrs.is_empty() {
+                            continue;
+                        }
+                        let label = event.str("name").unwrap_or("未知节点").to_string();
+                        let connected = {
+                            let mut table = self.peers.lock().await;
+                            let state = table.entry(from.to_string()).or_insert_with(|| {
+                                PeerState::from_parts(label.clone(), None, String::new())
+                            });
+                            state.candidates = addrs.clone();
+                            state.connected
+                        };
+                        if connected {
+                            tracing::debug!(
+                                "[session] {label} 换了候选地址，已连着就先不动这条链路"
+                            );
+                            continue;
+                        }
+                        spawn_answer(
+                            self.engine.clone(),
+                            self.peers.clone(),
+                            self.mesh.clone(),
+                            self.notify.clone(),
+                            self.answers.clone(),
+                            self.punching.clone(),
+                            node_id.to_string(),
+                            from,
+                            label,
+                            None,
+                            addrs,
+                            "punch_info",
+                        );
+                    }
+                    "peer_online" => {
+                        let Some(id) = event.str("node_id") else {
+                            continue;
+                        };
+                        if id == node_id.as_str() {
+                            continue;
+                        }
+                        let ip = event.str("virtual_ip").and_then(|s| s.parse().ok());
+                        let label = event.str("name").unwrap_or("").to_string();
+                        let nat = event.str("nat_type").unwrap_or("").to_string();
+                        let mut table = self.peers.lock().await;
+                        match table.get_mut(id) {
+                            Some(state) => {
+                                // 先看它原来是离线还是在线的：只有「真的从离线回来」
+                                // 才值得清退避。一台端口频繁变化的设备每重连一次
+                                // 就广播一次，以前每次都 mark_online 会把这个对端的
+                                // attempts/fails/冷却永远清零，等于无限快速重拨。
+                                let was_online = state.online;
+                                if !label.is_empty() {
+                                    state.name = label;
+                                }
+                                if ip.is_some() {
+                                    state.virtual_ip = ip;
+                                }
+                                state.nat = nat;
+                                if !was_online {
+                                    state.mark_online();
+                                    state.online_at = Some(Instant::now());
+                                } else if state
+                                    .online_at
+                                    .is_none_or(|t| t.elapsed() >= ONLINE_EVT_GAP)
+                                {
+                                    // 兜底：同一对端这么久没动过退避了，
+                                    // 就再给一次机会，防止它卡在冷却里出不来。
+                                    //
+                                    // 顺手把这段时间攒的失败与冷却清掉：服务端已经把
+                                    // 重复广播按 60 秒节流，能走到这里说明它是**隔了一阵
+                                    // 又主动报了一次到**（多半换了端口）。不清的话，
+                                    // 一台反复换端口的设备会一直卡在 5 分钟冷却里，
+                                    // 只能等冷却自然到期。这里最多 5 分钟清一次，
+                                    // 不会退化成「每次广播都无限重拨」。
+                                    state.attempts = 0;
+                                    state.fails = 0;
+                                    state.cool_until = None;
+                                    state.refused_until = None;
+                                    state.reported = false;
+                                    state.online_at = Some(Instant::now());
+                                }
+                            }
+                            None => {
+                                // 新认识的对端：一定是第一次上线
+                                let mut state = PeerState::from_parts(label, ip, nat);
+                                state.online_at = Some(Instant::now());
+                                table.insert(id.to_string(), state);
+                            }
+                        }
+                        drop(table);
+                    }
+                    _ => {}
                 }
             }
 
