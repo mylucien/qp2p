@@ -240,6 +240,13 @@ impl WirePeer {
     }
 
     /// 收一个包并处理。`pkt` 是原始报文缓冲，`out` 是解密后的内层包。
+    /// 已经和这个对端（按 X25519 公钥认）有可用会话了吗。
+    ///
+    /// 只给会话循环选定时器节拍用：没有会话 = 有对端还没连上，转得快一点。
+    pub async fn has_session(&self, remote: &[u8; 32]) -> bool {
+        self.table.lock().await.contains_remote(remote)
+    }
+
     /// 在自己的 socket 上向几台 STUN 服务器各问一次，返回
     /// `(服务器 IP, 观测到的公网映射)`，交给 [`crate::stun::classify`]。
     ///
@@ -276,6 +283,57 @@ impl WirePeer {
                 _ => {
                     self.stun_waiters.lock().await.remove(&txid);
                 }
+            }
+        }
+        out
+    }
+
+    /// 启动阶段专用的 STUN：自己读 socket，不需要别人驱动 `recv`。
+    ///
+    /// 只允许在**没有收包循环时**调用（`qp2p up` 里就是「绑好 socket、还没起 pump」
+    /// 那一段）。一旦 pump 起来，它们会抢同一个 socket 的读，必须改用 [`Self::stun_probe`]。
+    pub async fn stun_probe_blocking(
+        &self,
+        servers: &[String],
+        timeout: Duration,
+    ) -> Vec<(IpAddr, SocketAddr)> {
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; 1500];
+        for raw in servers.iter().take(4) {
+            let Ok(server) = raw.parse::<SocketAddr>() else {
+                continue;
+            };
+            let txid: [u8; 12] = {
+                use rand::RngCore;
+                let mut t = [0u8; 12];
+                rand::rngs::OsRng.fill_bytes(&mut t);
+                t
+            };
+            if self
+                .send_to(&crate::stun::build_binding_request(txid), server)
+                .await
+                .is_err()
+            {
+                continue;
+            }
+            let deadline = Instant::now() + timeout;
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                let Ok(recv) = tokio::time::timeout(left, self.sock.recv_from(&mut buf)).await
+                else {
+                    break;
+                };
+                let Ok((n, from)) = recv else { break };
+                if crate::stun::txid_of(&buf[..n]) == Some(txid) {
+                    if let Ok(mapped) = crate::stun::parse_binding_response(&buf[..n]) {
+                        out.push((from.ip(), mapped));
+                    }
+                    break;
+                }
+                // 不是这次要的包：丢掉继续等（启动阶段不该有别的流量）
             }
         }
         out

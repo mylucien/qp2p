@@ -152,7 +152,7 @@ impl WsMode {
 }
 
 /// 后台 WS 任务往主循环送的东西。
-enum WsFeed {
+pub(crate) enum WsFeed {
     Event(Event),
     /// 连上了：主循环据此清空失败计数。
     Online,
@@ -288,8 +288,8 @@ async fn ws_feed(
 }
 
 /// 正在跑的一条后台 WS 任务。
-struct WsRun {
-    rx: tokio::sync::mpsc::Receiver<WsFeed>,
+pub(crate) struct WsRun {
+    pub(crate) rx: tokio::sync::mpsc::Receiver<WsFeed>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -300,7 +300,7 @@ impl Drop for WsRun {
     }
 }
 
-fn start_ws(client: &SignalClient, identity: &Identity, since: i64) -> WsRun {
+pub(crate) fn start_ws(client: &SignalClient, identity: &Identity, since: i64) -> WsRun {
     let (tx, rx) = tokio::sync::mpsc::channel::<WsFeed>(64);
     let task = tokio::spawn(ws_feed(client.clone(), identity.clone(), since, tx));
     WsRun { rx, task }

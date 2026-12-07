@@ -146,6 +146,11 @@ impl SessionTable {
         self.by_index.insert(index, session);
     }
 
+    /// 表里有没有这个对端（按静态公钥认）的会话。
+    pub fn contains_remote(&self, remote: &[u8; 32]) -> bool {
+        self.by_remote.contains_key(remote)
+    }
+
     pub fn by_index(&mut self, index: u32) -> Option<&mut Session> {
         self.by_index.get_mut(&index)
     }

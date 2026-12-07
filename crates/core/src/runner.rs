@@ -1,0 +1,503 @@
+//! 数据面 v2 的会话循环：注册、事件、对端目录、按需 STUN。
+//!
+//! 与 [`crate::session`] 的分工：那个是 QUIC 时代的主循环（拨号、打洞、选边、
+//! 判死重建一大堆），`--dataplane v1` 和安卓还在用；这里是 v2 的——
+//! 数据面换成 [`WirePeer`] 之后**没有主动拨号这回事**：
+//!
+//! - 建连由 TUN 来包触发（`wire::pump` 查目录 → `ensure_connected`），
+//! - 握手包自己就是打洞探针，收到 init 就地应答，
+//! - 所以这里只剩「把目录喂准 + 把候选报上去」这一件事。
+//!
+//! 少了什么：`dial_round`、`answer_punch`、`on_connected`、选边去重、
+//! 判死重建、预拨、休眠断链——它们要么由数据面自己解决，要么在懒打洞下不存在。
+
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::identity::Identity;
+use crate::session::{start_ws, token_rejected, Notify, WsFeed};
+use crate::signal::client::{Event, PeerInfo, SignalClient};
+use crate::stun::{self, NatKind};
+use crate::wire::dir::{Directory, PeerRecord, SharedDirectory};
+use crate::wire::keys::binding_message;
+use crate::wire::peer::WirePeer;
+use crate::wire::pump::SharedRoutes;
+
+/// 兜底的重新注册间隔。事件是推来的，注册只是「万一漏了」的安全网。
+const REGISTER_EVERY: Duration = Duration::from_secs(7200);
+/// 注册失败后的重试上限：60 → 120 → … → 600 秒。
+const REGISTER_RETRY_MAX: Duration = Duration::from_secs(600);
+/// 多久重新问一次 STUN（映射可能被 NAT 提前回收）。
+const STUN_EVERY: Duration = Duration::from_secs(600);
+/// 单次 STUN 探测等多久。
+const STUN_TIMEOUT: Duration = Duration::from_millis(1500);
+/// 没有事件时的主循环节拍：有对端没连上就快一点，其余慢一点。
+const TICK_ACTIVE: Duration = Duration::from_secs(5);
+const TICK_IDLE: Duration = Duration::from_secs(30);
+/// 服务端没有 Durable Object 时，隔多久再探一次。
+const WS_RETRY: Duration = Duration::from_secs(300);
+
+/// 一次性传入的运行参数。
+pub struct RunnerConfig {
+    pub client: SignalClient,
+    pub identity: Identity,
+    pub name: String,
+    /// 网络网段，用于给不带 `virtual_ip` 的老服务端兜底推导对端地址
+    pub net: Option<crate::route::Cidr>,
+    pub wanted_ip: Option<Ipv4Addr>,
+    pub peers: Vec<PeerInfo>,
+    pub ws_mode: crate::session::WsMode,
+    /// 数据面端点（隧道 socket）
+    pub wire: Arc<WirePeer>,
+    /// pump 用的摊平映射
+    pub routes: SharedRoutes,
+    /// 对端目录
+    pub dir: SharedDirectory,
+    /// STUN 服务器（在**隧道同一个 socket** 上问）
+    pub stun: Vec<String>,
+}
+
+/// 数据面 v2 的会话。
+pub struct Runner {
+    cfg: RunnerConfig,
+    notify: Notify,
+    stop: Arc<AtomicBool>,
+}
+
+impl Runner {
+    pub fn new(cfg: RunnerConfig, notify: Notify) -> Self {
+        Self {
+            cfg,
+            notify,
+            stop: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// 用调用方给的停止开关（外壳的「断开」按钮从这里进来）。
+    pub fn with_stop(mut self, stop: Arc<AtomicBool>) -> Self {
+        self.stop = stop;
+        self
+    }
+
+    pub fn stop_handle(&self) -> Arc<AtomicBool> {
+        self.stop.clone()
+    }
+
+    pub async fn run(self) {
+        let RunnerConfig {
+            client,
+            identity,
+            name,
+            net,
+            wanted_ip,
+            peers: initial,
+            ws_mode,
+            wire,
+            routes,
+            dir,
+            stun: stun_servers,
+        } = self.cfg;
+        let node_id = identity.node_id();
+        let notify = self.notify.clone();
+        let my_key = wire.public_key();
+
+        // 目录初值来自注册回包。不带公钥的（老服务端 / 老对端）会被跳过：
+        // 没有公钥就没法握手，留在表里只会让 pump 拿空 key 发 init。
+        {
+            let records: Vec<PeerRecord> = initial.iter().map(peer_record).collect();
+            let mut guard = dir.write().unwrap_or_else(|e| e.into_inner());
+            guard.replace_all(&records);
+            sync_routes(&guard, &routes);
+        }
+
+        let mut cursor: i64 = 0;
+        let mut ws_run = Some(start_ws(&client, &identity, cursor));
+        let mut ws_up = false;
+        let mut ws_retry_at: Option<Instant> = None;
+        let mut ws_retry_delay = WS_RETRY;
+        let mut ws_unsupported_notified = false;
+
+        // 启动就注册一次：得先拿到自己的虚拟地址和成员列表
+        let mut last_register = Instant::now() - REGISTER_EVERY;
+        let mut register_fails: u32 = 0;
+        let mut last_stun = Instant::now() - STUN_EVERY;
+        let mut public: Option<SocketAddr> = None;
+        let mut nat = NatKind::Unknown;
+        let mut announce_next = false;
+        let mut force_register = false;
+        // select 里醒来拿到的那一条，下一轮开头必须处理（不处理等于丢事件）
+        let mut pending: Option<WsFeed> = None;
+
+        if !ws_mode.wants_ws() {
+            notify.say(
+                "⚠ 配置里写的是轮询（signal.transport = poll），但协议 v2 起事件只能由长连接推送",
+            );
+            notify.say("  已按长连接运行；把它改回 ws 或 auto 可以消掉这条提示。");
+        }
+
+        while !self.stop.load(Ordering::Relaxed) {
+            // 0) 长连接需要时重建（服务端没有 DO 时按长退避探测）
+            if ws_run.is_none() && !ws_retry_at.is_some_and(|t| Instant::now() < t) {
+                ws_run = Some(start_ws(&client, &identity, cursor));
+            }
+
+            // 1) 掏空事件队列
+            let mut ws_failure: Option<String> = None;
+            let mut unsupported = false;
+            let mut items: Vec<WsFeed> = pending.take().into_iter().collect();
+            if let Some(run) = ws_run.as_mut() {
+                while let Ok(item) = run.rx.try_recv() {
+                    items.push(item);
+                }
+            }
+            for item in items {
+                match item {
+                    WsFeed::Event(event) => {
+                        if event.seq > cursor {
+                            cursor = event.seq;
+                        }
+                        on_event(&event, net, &dir, &routes);
+                    }
+                    WsFeed::Online => {
+                        if !ws_up {
+                            ws_up = true;
+                            tracing::info!("[runner] 信令长连接已建立");
+                        }
+                        ws_unsupported_notified = false;
+                        ws_retry_delay = WS_RETRY;
+                    }
+                    WsFeed::Kick(reason) => {
+                        notify.say(&format!("⚠ {reason}（本节点已被移出这个网络，无法继续）"));
+                        return;
+                    }
+                    WsFeed::Fatal(message) => {
+                        notify.say(&format!("⚠ 加入令牌被拒绝：{message}"));
+                        notify.say(
+                            "  现有直连还能用，但新节点连不上来了。重新加入：qp2p join <新令牌>",
+                        );
+                        return;
+                    }
+                    WsFeed::Superseded => {
+                        notify.say(
+                            "⚠ 这个节点身份被另一条连接接管了（多半是另一台设备用了同一份配置）",
+                        );
+                        notify.say("  已停止重连。要在这台设备上用，先关掉另一台。");
+                        return;
+                    }
+                    WsFeed::Unsupported(message) => {
+                        unsupported = true;
+                        ws_failure = Some(message);
+                    }
+                    WsFeed::Closed { code, reason } => {
+                        ws_failure = Some(format!("连接被关闭 code={code} {reason}"));
+                    }
+                    WsFeed::Down(message) => {
+                        ws_failure = Some(message);
+                    }
+                }
+            }
+
+            if let Some(reason) = ws_failure {
+                if ws_up {
+                    ws_up = false;
+                    notify.say(&format!("⚠ 信令长连接断开（{reason}），正在自动重连"));
+                    notify.say("  断开期间本节点只能主动连出去，对端无法唤醒它。直连不受影响。");
+                }
+                if unsupported {
+                    // 没有 Durable Object 的服务端永远没有推送能力：只剩自己往外连。
+                    // 按长退避继续探，服务端升级后能自动恢复。
+                    if !ws_unsupported_notified {
+                        ws_unsupported_notified = true;
+                        notify.say(&format!("⚠ 服务端没有 Durable Object（{reason}）"));
+                        notify
+                            .say("  要信令服务升到 2.7 以上才能推送事件。在此之前只能主动连出去。");
+                    }
+                    ws_run = None;
+                    pending = None;
+                    ws_retry_at = Some(Instant::now() + ws_retry_delay);
+                    ws_retry_delay = (ws_retry_delay * 2).min(Duration::from_secs(3600));
+                }
+            }
+
+            // 2) 定期重新问 STUN：映射可能被 NAT 提前回收，换了就要重报
+            if last_stun.elapsed() >= STUN_EVERY {
+                last_stun = Instant::now();
+                let obs = wire.stun_probe(&stun_servers, STUN_TIMEOUT).await;
+                if !obs.is_empty() {
+                    nat = stun::classify(&obs);
+                    let fresh = obs
+                        .iter()
+                        .map(|(_, mapped)| *mapped)
+                        .find(|a| matches!(a.ip(), std::net::IpAddr::V4(_)))
+                        .or_else(|| obs.first().map(|(_, m)| *m));
+                    if fresh != public {
+                        if public.is_some() {
+                            tracing::info!("[runner] 公网映射变化 {public:?} → {fresh:?}");
+                            // 新映射可能和旧的一模一样（端口保留型 NAT）：服务端
+                            // 看不出变化，但对端可能已经进了冷却，要求广播一次上线
+                            announce_next = true;
+                        }
+                        public = fresh;
+                        force_register = true;
+                    }
+                } else if public.is_none() {
+                    tracing::debug!("[runner] STUN 没有回应，先只报内网候选");
+                }
+            }
+
+            // 3) 注册（兜底定时 / 映射变了 / 首次）
+            let gap = if register_fails == 0 {
+                REGISTER_EVERY
+            } else {
+                register_retry_gap(register_fails)
+            };
+            if force_register || last_register.elapsed() >= gap {
+                let candidates = candidates_of(&wire, public);
+                let binding = {
+                    let msg = binding_message(&node_id.to_string(), my_key);
+                    hex::encode(identity.sign(&msg))
+                };
+                last_register = Instant::now();
+                force_register = false;
+                match client
+                    .register(
+                        &identity,
+                        &name,
+                        "",
+                        &candidates,
+                        nat.as_str(),
+                        wanted_ip,
+                        announce_next,
+                        Some((&my_key, binding.as_str())),
+                    )
+                    .await
+                {
+                    Ok(reply) => {
+                        if register_fails > 0 {
+                            register_fails = 0;
+                            tracing::info!("[runner] 登记已恢复");
+                        }
+                        announce_next = false;
+                        if !reply.dropped_candidates.is_empty() {
+                            tracing::warn!(
+                                "[runner] 服务端丢弃了 {} 个候选：{}（常见原因：出口 IP 与 STUN 映射不一致）",
+                                reply.dropped_candidates.len(),
+                                reply.dropped_candidates.join(", ")
+                            );
+                        }
+                        let records: Vec<PeerRecord> =
+                            reply.peers.iter().map(peer_record).collect();
+                        let mut guard = dir.write().unwrap_or_else(|e| e.into_inner());
+                        guard.replace_all(&records);
+                        sync_routes(&guard, &routes);
+                    }
+                    Err(e) => {
+                        let text = format!("{e:#}");
+                        if token_rejected(&e) {
+                            notify.say(&format!(
+                                "⚠ 登记被服务端拒绝（{text}）：可能网络已被删除或换了准入密码。现有直连还能用，但新节点连不上来。"
+                            ));
+                        }
+                        register_fails = register_fails.saturating_add(1);
+                        let secs = register_retry_gap(register_fails).as_secs();
+                        tracing::debug!(
+                            "[runner] 注册失败（第 {} 次，{secs} 秒后重试）：{text}",
+                            register_fails
+                        );
+                        if register_fails == 1 {
+                            notify.say(&format!("⚠ 刷新登记失败：{text}（{secs} 秒后重试）"));
+                        }
+                    }
+                }
+            }
+
+            // 4) 等下一轮：事件来了立刻醒，否则按「有没有对端还没连上」选节拍
+            let period = if any_peer_unconnected(&wire, &dir).await {
+                TICK_ACTIVE
+            } else {
+                TICK_IDLE
+            };
+            pending = match ws_run.as_mut() {
+                Some(run) => {
+                    tokio::select! {
+                        _ = tokio::time::sleep(period) => None,
+                        item = run.rx.recv() => item,
+                    }
+                }
+                None => {
+                    tokio::time::sleep(period).await;
+                    None
+                }
+            };
+        }
+
+        notify.say("· 会话已停止");
+    }
+}
+
+/// 处理一条事件。v2 只关心「对端是谁、地址是多少」。
+fn on_event(
+    event: &Event,
+    net: Option<crate::route::Cidr>,
+    dir: &SharedDirectory,
+    routes: &SharedRoutes,
+) {
+    match event.kind.as_str() {
+        // 对端上线 / 换地址：更新目录。建连不靠这个——来包时 pump 按目录直接握手。
+        "peer_online" | "punch_info" => {
+            let Some(rec) = record_from_event(event, net) else {
+                return;
+            };
+            let changed = {
+                let mut guard = dir.write().unwrap_or_else(|e| e.into_inner());
+                guard.upsert(&rec)
+            };
+            if changed {
+                let guard = dir.read().unwrap_or_else(|e| e.into_inner());
+                sync_routes(&guard, routes);
+            }
+        }
+        // 对端要求撮合：v2 不需要任何应答动作，它马上会把握手包发过来
+        "punch_request" => {
+            tracing::debug!("[runner] 对端请求撮合，等它的握手包即可");
+        }
+        _ => {}
+    }
+}
+
+/// 有在线、但还没有会话的对端吗（只用来选定时器节拍，不影响正确性）。
+async fn any_peer_unconnected(wire: &Arc<WirePeer>, dir: &SharedDirectory) -> bool {
+    let keys: Vec<[u8; 32]> = {
+        let guard = dir.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .iter()
+            .filter(|(_, e)| e.online)
+            .map(|(_, e)| e.pubkey)
+            .collect()
+    };
+    for key in keys {
+        if !wire.has_session(&key).await {
+            return true;
+        }
+    }
+    false
+}
+
+/// 把目录同步到 pump 的摊平映射表。
+///
+/// 全量重建而不是增量：目录最多几十个对端，重建比维护三份 diff 便宜，
+/// 也不会出现「某次更新忘了刷」的漏。
+fn sync_routes(dir: &Directory, routes: &SharedRoutes) {
+    let mut table = routes.write().unwrap_or_else(|e| e.into_inner());
+    table.clear();
+    for (ip, entry) in dir.iter() {
+        table.add(*ip, entry.pubkey, entry.candidates.clone());
+    }
+}
+
+/// 事件字段拼成目录记录。
+///
+/// `punch_info` 用 `from/name/candidates`，`peer_online` 用 `node_id/virtual_ip`，
+/// 这里统一。
+fn record_from_event(event: &Event, net: Option<crate::route::Cidr>) -> Option<PeerRecord> {
+    let raw = event
+        .str("node_id")
+        .or_else(|| event.str("from"))
+        .or_else(|| event.str("id"))?;
+    let node_id = crate::identity::NodeId::parse(raw)?;
+    let ip = event
+        .str("virtual_ip")
+        .and_then(|s| s.parse::<Ipv4Addr>().ok())
+        .or_else(|| {
+            net.map(|cidr| crate::identity::derive_virtual_ip(&node_id, cidr.base, cidr.prefix, 0))
+        })?;
+    Some(PeerRecord {
+        node_id: node_id.to_string(),
+        pubkey: event.str("x25519").and_then(parse_key),
+        virtual_ip: ip,
+        candidates: event.strings("candidates").to_vec(),
+        online: true,
+    })
+}
+
+fn parse_key(text: &str) -> Option<[u8; 32]> {
+    hex::decode(text.trim()).ok()?.try_into().ok()
+}
+
+/// 注册回包里的对端 → 目录记录。
+fn peer_record(peer: &PeerInfo) -> PeerRecord {
+    PeerRecord {
+        node_id: peer.node_id.clone(),
+        pubkey: parse_key(&peer.x25519),
+        virtual_ip: peer
+            .virtual_ip
+            .parse::<Ipv4Addr>()
+            .unwrap_or(Ipv4Addr::UNSPECIFIED),
+        candidates: peer.candidates.clone(),
+        online: peer.online,
+    }
+}
+
+/// 注册失败后的重试间隔：60 → 120 → 240 → 480 → 600 秒。
+fn register_retry_gap(fails: u32) -> Duration {
+    let exp = fails.saturating_sub(1).min(4);
+    Duration::from_secs(60 * (1u64 << exp)).min(REGISTER_RETRY_MAX)
+}
+
+/// 上报的候选：公网映射 + 本机网卡地址（外加显式绑定时的那个地址）。
+///
+/// 公网映射必须是「隧道这个 socket」问出来的——另起端口学到的属于那个端口。
+fn candidates_of(wire: &WirePeer, public: Option<SocketAddr>) -> Vec<String> {
+    let port = wire.local_addr.port();
+    let mut out: Vec<String> = Vec::new();
+    if let Some(addr) = public {
+        out.push(addr.to_string());
+    }
+    let local = wire.local_addr;
+    if !local.ip().is_unspecified() && !local.ip().is_loopback() {
+        out.push(local.to_string());
+    }
+    for addr in crate::socket::local_v4_candidates(port) {
+        out.push(addr.to_string());
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn register_backoff_grows_then_caps() {
+        let secs: Vec<u64> = (1..8).map(|n| register_retry_gap(n).as_secs()).collect();
+        assert_eq!(secs, vec![60, 120, 240, 480, 600, 600, 600]);
+    }
+
+    #[test]
+    fn event_records_need_a_pubkey_to_be_useful() {
+        // 没有 x25519 的对端进不了目录（没法握手），但节点本身仍会被记录下来
+        let mut map = serde_json::Map::new();
+        map.insert("from".into(), serde_json::Value::String("aa".repeat(16)));
+        map.insert(
+            "candidates".into(),
+            serde_json::Value::Array(vec![serde_json::Value::String("1.2.3.4:5".into())]),
+        );
+        map.insert(
+            "virtual_ip".into(),
+            serde_json::Value::String("10.0.0.2".into()),
+        );
+        let event = Event {
+            seq: 1,
+            kind: "punch_info".into(),
+            data: map,
+        };
+        let rec = record_from_event(&event, None).expect("能解析出虚拟地址");
+        assert!(rec.pubkey.is_none());
+        assert_eq!(rec.candidates, vec!["1.2.3.4:5".to_string()]);
+        assert_eq!(rec.virtual_ip, Ipv4Addr::new(10, 0, 0, 2));
+    }
+}

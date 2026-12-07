@@ -81,6 +81,10 @@ impl Directory {
             .map(|(ip, _)| *ip)
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = (&Ipv4Addr, &Entry)> {
+        self.peers.iter()
+    }
+
     pub fn online_ips(&self) -> Vec<Ipv4Addr> {
         self.peers
             .iter()

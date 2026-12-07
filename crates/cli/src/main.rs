@@ -1115,7 +1115,281 @@ async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
+/// 上线。默认走数据面 v2（UDP + Noise）；`--dataplane v1` 回到 QUIC 老路径，
+/// 用来在真机上并排对比（替换测试阶段靠它）。
 async fn cmd_up(args: &[String]) -> Result<()> {
+    let flags = Flags::parse(args)?;
+    let plane = flags.get("dataplane").unwrap_or("v2").trim().to_lowercase();
+    if plane == "v1" || plane == "quic" {
+        return cmd_up_quic(args).await;
+    }
+    cmd_up_v2(args).await
+}
+
+/// 数据面 v2：UDP + Noise，懒打洞（来包才建连），信令只管登记与目录。
+async fn cmd_up_v2(args: &[String]) -> Result<()> {
+    use qp2p_core::runner::{Runner, RunnerConfig};
+    use qp2p_core::wire::dir::{Directory, SharedDirectory};
+    use qp2p_core::wire::keys::StaticKeys;
+    use qp2p_core::wire::pump::{self, PumpRoutes, SharedRoutes};
+    use qp2p_core::wire::{WireConfig, WirePeer};
+
+    let flags = Flags::parse(args)?;
+    if flags.flag("help") {
+        print!("{HELP}");
+        return Ok(());
+    }
+
+    let (mut config, config_path) = load_config(&flags)?;
+    let network = active_network(&config)?;
+    let worker = worker_of(&config, &flags)?;
+    let client = SignalClient::new(&worker, &network.token)?;
+    let name = node_name(&config, &flags);
+    let bind = flags.addr("bind", Some(&config.listen))?;
+    let stun = if flags.many("stun").is_empty() {
+        config.stun.clone()
+    } else {
+        flags.many("stun")
+    };
+    let mtu: u16 = match flags.get("mtu") {
+        Some(raw) => raw.parse().context("--mtu 不是数字")?,
+        None => config.mtu.unwrap_or(1400),
+    };
+    let dev = flags
+        .get("dev")
+        .map(str::to_string)
+        .or_else(|| config.dev.clone())
+        .unwrap_or_else(|| "qp2p0".to_string());
+    let routes = if flags.many("route").is_empty() {
+        config.routes.clone()
+    } else {
+        flags.many("route")
+    };
+    let data_dir = data_dir(&flags);
+
+    println!("qp2p {} · 网络 {}", env!("CARGO_PKG_VERSION"), network.id);
+    println!("信令 {worker}");
+    println!("数据面 v2（UDP + Noise，来包才建连）");
+
+    let identity = qp2p_core::identity::Identity::load_or_create(data_dir.as_deref())
+        .context("读取身份失败")?;
+    let keys = StaticKeys::load_or_create(data_dir.as_deref()).context("读取 X25519 密钥失败")?;
+    let node_id = identity.node_id();
+
+    let wire = WirePeer::bind(
+        WireConfig {
+            keys: keys.clone(),
+            network_id: network.id.clone(),
+            psk: None,
+        },
+        bind,
+    )
+    .await
+    .context("绑定 UDP 失败（端口被占用？用 --bind 换一个）")?;
+    println!("本机 {name}  node_id={node_id}");
+    println!("隧道 X25519  {}", hex::encode(wire.public_key()));
+    println!("监听 {}", wire.local_addr);
+
+    // 启动阶段的 STUN：此刻还没有收包循环，可以直接读这个 socket
+    let observations = wire
+        .stun_probe_blocking(&stun, std::time::Duration::from_millis(1500))
+        .await;
+    let nat = qp2p_core::stun::classify(&observations);
+    let public = observations
+        .iter()
+        .map(|(_, mapped)| *mapped)
+        .find(|a| matches!(a.ip(), std::net::IpAddr::V4(_)))
+        .or_else(|| observations.first().map(|(_, m)| *m));
+    match public {
+        Some(addr) => println!("公网映射 {addr}（NAT {}）", nat.as_str()),
+        None => println!("公网映射 未知（STUN 不可达，只能靠内网候选）"),
+    }
+
+    let port = wire.local_addr.port();
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(addr) = public {
+        candidates.push(addr.to_string());
+    }
+    if !bind.ip().is_unspecified() && !bind.ip().is_loopback() {
+        candidates.push(bind.to_string());
+    }
+    for addr in qp2p_core::socket::local_v4_candidates(port) {
+        candidates.push(addr.to_string());
+    }
+    candidates.sort();
+    candidates.dedup();
+
+    let wanted_ip: Option<Ipv4Addr> = network.virtual_ip.as_deref().and_then(|s| s.parse().ok());
+    let wire_key = wire.public_key();
+    let binding = {
+        let msg = qp2p_core::wire::keys::binding_message(&node_id.to_string(), &wire_key);
+        hex::encode(identity.sign(&msg))
+    };
+    let reply = match client
+        .register(
+            &identity,
+            &name,
+            "",
+            &candidates,
+            nat.as_str(),
+            wanted_ip,
+            false,
+            Some((&wire_key, binding.as_str())),
+        )
+        .await
+    {
+        Ok(reply) => {
+            if !reply.dropped_candidates.is_empty() {
+                println!(
+                    "· 服务端丢弃了 {} 个候选：{}（常见原因：出口 IP 与 STUN 映射不一致）",
+                    reply.dropped_candidates.len(),
+                    reply.dropped_candidates.join(", ")
+                );
+            }
+            reply
+        }
+        Err(e) if qp2p_core::session::token_rejected(&e) => bail!(
+            "加入令牌已失效（网络被删除，或管理员执行了 qp2p rotate）。\n\
+             找管理员要新令牌，然后重新 qp2p join <新令牌>"
+        ),
+        Err(e) => return Err(e).context("向信令服务器注册失败"),
+    };
+
+    let virtual_ip: Ipv4Addr = reply
+        .node
+        .virtual_ip
+        .parse()
+        .with_context(|| format!("服务端给的虚拟地址不合法：{}", reply.node.virtual_ip))?;
+    println!(
+        "虚拟地址 {virtual_ip}/{}（{}）",
+        cidr_prefix(&reply.network.cidr),
+        reply.network.name
+    );
+    if reply.peers.is_empty() {
+        println!("成员 目前只有你一个，把令牌发给别的机器：qp2p token");
+    } else {
+        let online = reply.peers.iter().filter(|p| p.online).count();
+        println!("成员 {} 个（在线 {}）", reply.peers.len(), online);
+    }
+    if !reply.durable {
+        println!("注意 服务端没绑 D1，多地域部署时可能互相看不见");
+    }
+
+    // 记下网段与地址，status 不用再问一遍
+    if config.network.as_ref().map(|n| n.cidr.clone()) != Some(Some(reply.network.cidr.clone()))
+        || config.network.as_ref().and_then(|n| n.virtual_ip.clone())
+            != Some(virtual_ip.to_string())
+    {
+        if let Some(entry) = config.network.as_mut() {
+            entry.cidr = Some(reply.network.cidr.clone());
+            entry.virtual_ip = Some(virtual_ip.to_string());
+        }
+        let _ = save_config(&config, &config_path);
+    }
+    if flags.flag("save") {
+        config.node_name = name.clone();
+        config.mtu = Some(mtu);
+        config.dev = Some(dev.clone());
+        config.routes = routes.clone();
+        config.listen = bind.to_string();
+        if !stun.is_empty() {
+            config.stun = stun.clone();
+        }
+        save_config(&config, &config_path)?;
+    }
+
+    let net_cidr: Option<qp2p_core::route::Cidr> = reply.network.cidr.parse().ok();
+
+    // 目录与映射：会话循环写，pump 每个包读
+    let dir: SharedDirectory = std::sync::Arc::new(std::sync::RwLock::new(Directory::new()));
+    let shared_routes: SharedRoutes =
+        std::sync::Arc::new(std::sync::RwLock::new(PumpRoutes::new()));
+
+    let want_tun = !(flags.flag("punch-only") || flags.flag("no-tun"));
+    let link = if want_tun {
+        match open_tun_link(&dev, &routes, &reply.network.cidr, virtual_ip, mtu) {
+            Ok(link) => {
+                println!("虚拟网卡 {dev} 已就绪：可以 ping 其它成员的虚拟地址");
+                Some(link)
+            }
+            Err(e) => {
+                println!("虚拟网卡创建失败：{e:#}");
+                println!("已降级为「只打洞」模式：能看到谁连上了，但 ping 不通对端。");
+                println!("Linux 需要 sudo（或 CAP_NET_ADMIN），Windows 需要管理员，并让 wintun.dll 和 qp2p.exe 放在一起。");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let idle = std::time::Duration::from_secs(
+        flags
+            .get("idle")
+            .and_then(|v| v.parse::<u64>().ok())
+            .or(config.idle)
+            .filter(|secs| *secs > 0)
+            .unwrap_or(120),
+    );
+
+    // pump 必须先起来：它拉起收包任务，会话循环里的周期 STUN 才有响应可读
+    let mut pump_task = link.map(|link| {
+        let wire = wire.clone();
+        let routes = shared_routes.clone();
+        tokio::spawn(async move {
+            if let Err(e) = pump::run(wire, link, routes, idle).await {
+                tracing::warn!("[pump] 退出：{e:#}");
+            }
+        })
+    });
+
+    let ws_mode = {
+        let choice = flags
+            .get("transport")
+            .or(config.signal_transport.as_deref())
+            .unwrap_or("auto")
+            .trim()
+            .to_lowercase();
+        match choice.as_str() {
+            "ws" | "websocket" => qp2p_core::session::WsMode::Always,
+            "poll" | "http" => qp2p_core::session::WsMode::Never,
+            _ => qp2p_core::session::WsMode::Auto,
+        }
+    };
+
+    let runner = Runner::new(
+        RunnerConfig {
+            client,
+            identity,
+            name,
+            net: net_cidr,
+            wanted_ip,
+            peers: reply.peers.clone(),
+            ws_mode,
+            wire,
+            routes: shared_routes,
+            dir,
+            stun,
+        },
+        qp2p_core::session::Notify::new(|msg: &str| println!("{msg}")),
+    );
+
+    println!("\n已上线（Ctrl+C 退出）。有流量时才会建连，空闲不握手。");
+
+    let mut task = tokio::spawn(runner.run());
+    tokio::select! {
+        _ = shutdown_signal() => println!("\n收到中断，正在退出…"),
+        _ = &mut task => println!("信令循环意外结束"),
+    }
+    task.abort();
+    if let Some(t) = pump_task.as_mut() {
+        t.abort();
+    }
+    Ok(())
+}
+
+/// 数据面 v1（QUIC）：打洞、选边、判死重建那一套。留给对比测试。
+async fn cmd_up_quic(args: &[String]) -> Result<()> {
     let flags = Flags::parse(args)?;
     if flags.flag("help") {
         print!("{HELP}");
@@ -1359,6 +1633,39 @@ async fn cmd_up(args: &[String]) -> Result<()> {
 }
 
 /// 建虚拟网卡并启动数据面，返回连接表。
+/// 只建网卡并起读写循环，把 [`qp2p_core::route::TunLink`] 交出去。
+///
+/// 与 [`open_tun`] 的区别：那条会顺手建 `MeshLinks`（QUIC 数据面），
+/// 数据面 v2 自己握着 socket，只要裸的 TunLink。
+fn open_tun_link(
+    dev: &str,
+    routes: &[String],
+    network_cidr: &str,
+    virtual_ip: Ipv4Addr,
+    mtu: u16,
+) -> Result<qp2p_core::route::TunLink> {
+    let cidr: qp2p_core::route::Cidr = network_cidr
+        .parse()
+        .with_context(|| format!("服务端给的网段不合法：{network_cidr}"))?;
+    let mtu = qp2p_core::route::clamp_mtu(mtu);
+    let config = qp2p_core::route::TunConfig {
+        name: dev.to_string(),
+        address: virtual_ip,
+        prefix: cidr.prefix,
+        mtu,
+    };
+    let device = qp2p_core::route::open(&config)?;
+    for raw in routes {
+        let extra: qp2p_core::route::Cidr = raw
+            .parse()
+            .with_context(|| format!("--route 不是合法网段：{raw}"))?;
+        qp2p_core::route::add_route(&config.name, &extra)
+            .with_context(|| format!("添加路由 {extra} 失败"))?;
+        println!("路由 {extra} → {}", config.name);
+    }
+    Ok(qp2p_core::route::spawn_io(device, mtu))
+}
+
 fn open_tun(
     dev: &str,
     routes: &[String],

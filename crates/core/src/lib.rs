@@ -16,6 +16,7 @@ pub mod link;
 pub mod path;
 pub mod peer;
 pub mod route;
+pub mod runner;
 pub mod secret_file;
 pub mod session;
 pub mod signal;

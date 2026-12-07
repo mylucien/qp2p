@@ -51,6 +51,12 @@ impl PumpRoutes {
         self.endpoints.get(remote)
     }
 
+    /// 清空整张表（信令给了新快照时重建）。
+    pub fn clear(&mut self) {
+        self.virt_to_remote.clear();
+        self.endpoints.clear();
+    }
+
     /// 换掉某个对端的候选地址（`punch_info` 之后映射变了）。
     pub fn set_endpoints(&mut self, remote: [u8; 32], endpoints: Vec<SocketAddr>) {
         self.endpoints.insert(remote, endpoints);
