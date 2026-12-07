@@ -165,6 +165,32 @@ impl WirePeer {
         Ok(())
     }
 
+    /// 确保正在跟这个对端握手；已经在握（`gap` 内试过）或已有会话时什么都不做。
+    ///
+    /// 返回是否真的发起了新一轮。TUN 来包时每包都会调它，所以必须有这个节流：
+    /// 没有的话一个握不上的对端会被每个包各触发一轮 96 字节的 init。
+    pub async fn ensure_connected(
+        &self,
+        remote: [u8; 32],
+        endpoints: &[SocketAddr],
+        gap: Duration,
+    ) -> Result<bool> {
+        if self.table.lock().await.by_remote(&remote).is_some() {
+            return Ok(false);
+        }
+        {
+            let pending = self.pending.lock().await;
+            if pending
+                .values()
+                .any(|p| p.remote == remote && p.started.elapsed() < gap)
+            {
+                return Ok(false);
+            }
+        }
+        self.connect(remote, endpoints).await?;
+        Ok(true)
+    }
+
     /// 发一个内层包。没有会话就返回 `false`。
     pub async fn send(&self, remote: &[u8; 32], payload: &[u8]) -> Result<bool> {
         let mut pkt = vec![0u8; DATA_HEADER_LEN + payload.len() + super::TAG_LEN];

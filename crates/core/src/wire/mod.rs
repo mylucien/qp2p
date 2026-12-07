@@ -10,6 +10,7 @@ pub mod handshake;
 pub mod header;
 pub mod keys;
 pub mod peer;
+pub mod pump;
 pub mod replay;
 pub mod session;
 

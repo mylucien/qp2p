@@ -66,6 +66,9 @@ Windows 上双击 qp2p.exe（或直接敲 qp2p 不带参数）就是打开图形
   qp2p forward --bind <addr> --peer <addr> [--dialer] (--peer-id <id> | --any-peer)
                --listen <addr> --target <addr> [--serve <addr>]...
   qp2p tun     --bind <addr> --peer <addr> [--dialer] (--peer-id <id> | --any-peer)
+  qp2p wire    --addr <本机虚拟地址> --peer <虚拟地址>=<X25519公钥>@<host:port> [...]
+               [--key <X25519私钥hex>] [--bind <addr>] [--net <网络名>] [--dev <名字>] [--mtu <n>]
+               数据面 v2（UDP + Noise）的直连调试命令：不需要信令服务器
   qp2p doctor  [--bind <addr>] [--stun <host:port>]...
   qp2p -V | --version
 
@@ -175,6 +178,7 @@ async fn run(args: &[String]) -> Result<()> {
         Some("punch") => cmd_punch(&args[1..]).await,
         Some("forward") => cmd_forward(&args[1..]).await,
         Some("tun") => cmd_tun(&args[1..]).await,
+        Some("wire") => cmd_wire(&args[1..]).await,
         Some(other) => {
             print!("{HELP}");
             bail!("未知命令：{other}")
@@ -1460,6 +1464,122 @@ async fn cmd_doctor(args: &[String]) -> Result<()> {
         println!("candidate {candidate}");
     }
     Ok(())
+}
+
+/// 数据面 v2 的直连调试命令：不走信令，手工指定对端公钥与地址。
+///
+/// 用途是把新数据面（UDP + Noise）单独跑通：两台机器各配一次就能像普通网卡一样互 ping。
+/// 它故意**不复用** `--data-dir` 里的身份：X25519 是数据面自己的密钥，与 Ed25519 分开。
+async fn cmd_wire(args: &[String]) -> Result<()> {
+    use qp2p_core::wire::{pump, StaticKeys, WireConfig, WirePeer};
+
+    let flags = Flags::parse(args)?;
+    let net = flags.get("net").unwrap_or("home").to_string();
+
+    // 密钥：给了就复用，没给就现场生成并打印一次（两边配对要用）
+    let (keys, generated) = match flags.get("key") {
+        Some(secret) => (StaticKeys::from_hex(secret)?, false),
+        None => (StaticKeys::generate(), true),
+    };
+    let local_pub = *keys.public();
+    println!("X25519 公钥 : {}", hex::encode(local_pub));
+    if generated {
+        println!("X25519 私钥 : {}", keys.to_hex());
+        println!("              （只打印这一次；要固定身份就下次用 --key 传回来）");
+    }
+    println!("网络名     : {net}（决定报文类型掩码与握手 prologue，两端必须一致）");
+
+    let addr_text = flags
+        .get("addr")
+        .context("缺少 --addr <本机虚拟地址>，例如 --addr 10.78.0.1")?;
+    let address: std::net::Ipv4Addr = addr_text
+        .parse()
+        .with_context(|| format!("--addr 不是合法 IPv4：{addr_text}"))?;
+
+    let mut routes = pump::PumpRoutes::new();
+    for raw in flags.many("peer") {
+        // 格式：<对端虚拟地址>=<X25519 公钥 hex>@<host:port>[,<host:port>...]
+        let (ip_part, rest) = raw.split_once('=').with_context(|| {
+            format!("--peer 缺少 =（应为 10.78.0.2=<公钥>@1.2.3.4:51820）：{raw}")
+        })?;
+        let (pub_part, addr_part) = rest
+            .rsplit_once('@')
+            .with_context(|| format!("--peer 缺少 @（应为 <公钥>@<地址>）：{raw}"))?;
+        let peer_ip: std::net::Ipv4Addr = ip_part
+            .trim()
+            .parse()
+            .with_context(|| format!("--peer 的虚拟地址不合法：{ip_part}"))?;
+        let pub_bytes = hex::decode(pub_part.trim())
+            .with_context(|| format!("--peer 的公钥不是十六进制：{pub_part}"))?;
+        let remote: [u8; 32] = pub_bytes
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("--peer 的公钥必须是 32 字节（64 个 hex 字符）"))?;
+        let endpoints: Vec<std::net::SocketAddr> = addr_part
+            .split(',')
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| {
+                s.trim()
+                    .parse()
+                    .with_context(|| format!("--peer 的地址不合法：{s}"))
+            })
+            .collect::<Result<_>>()?;
+        println!(
+            "对端       : {peer_ip} → {} @ {}",
+            hex::encode(&remote[..8]),
+            endpoints
+                .iter()
+                .map(|e| e.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        routes.add(peer_ip, remote, endpoints);
+    }
+    if routes.virt_to_remote.is_empty() {
+        bail!("至少要给一个 --peer，否则没有可发的对端");
+    }
+
+    let bind = flags.addr("bind", Some("0.0.0.0:51820"))?;
+    let mtu = flags
+        .get("mtu")
+        .unwrap_or("1380")
+        .parse::<u16>()
+        .context("--mtu 不是数字")?;
+    let mtu = qp2p_core::route::clamp_mtu(mtu);
+    let dev = flags.get("dev").unwrap_or("qp2p0").to_string();
+    let idle = std::time::Duration::from_secs(
+        flags
+            .get("idle")
+            .unwrap_or("120")
+            .parse()
+            .context("--idle 不是秒数")?,
+    );
+
+    let peer = WirePeer::bind(
+        WireConfig {
+            keys,
+            network_id: net,
+            psk: None,
+        },
+        bind,
+    )
+    .await?;
+    println!("监听       : {}", peer.local_addr);
+
+    let config = qp2p_core::route::TunConfig {
+        name: dev.clone(),
+        address,
+        prefix: 16,
+        mtu,
+    };
+    let device = qp2p_core::route::open(&config).with_context(|| {
+        format!("创建虚拟网卡 {dev} 失败（Linux 需要 root；Windows 需要管理员并带 wintun.dll）")
+    })?;
+    let link = qp2p_core::route::spawn_io(device, mtu);
+
+    println!("虚拟网卡   : {dev} {address}/16 mtu={mtu}");
+    println!("已就绪：现在可以 ping 对端的虚拟地址了（Ctrl+C 退出）");
+
+    pump::run(peer, link, routes, idle).await
 }
 
 async fn cmd_punch(args: &[String]) -> Result<()> {
