@@ -40,8 +40,8 @@ pub fn type_mask(network_id: &str) -> [u8; TYPE_LEN] {
 pub fn put_type(out: &mut [u8], kind: u32, mask: [u8; TYPE_LEN]) {
     debug_assert!(out.len() >= TYPE_LEN);
     let raw = kind.to_le_bytes();
-    for i in 0..TYPE_LEN {
-        out[i] = raw[i] ^ mask[i];
+    for ((slot, byte), m) in out.iter_mut().zip(raw).zip(mask) {
+        *slot = byte ^ m;
     }
 }
 
@@ -51,8 +51,8 @@ pub fn get_type(buf: &[u8], mask: [u8; TYPE_LEN]) -> Option<u32> {
         return None;
     }
     let mut raw = [0u8; TYPE_LEN];
-    for i in 0..TYPE_LEN {
-        raw[i] = buf[i] ^ mask[i];
+    for ((slot, byte), m) in raw.iter_mut().zip(buf).zip(mask) {
+        *slot = byte ^ m;
     }
     let kind = u32::from_le_bytes(raw);
     matches!(kind, TYPE_INIT | TYPE_RESP | TYPE_DATA).then_some(kind)

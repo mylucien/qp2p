@@ -35,8 +35,19 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 bytes = "1"
 # 数据面每包查表用的哈希器：键只有 4 字节虚拟地址，FxHash 比 SipHash 快一倍
 rustc-hash = "2"
-# 数据面 v2：Noise IKpsk2（snow 的默认 resolver 是纯 Rust，Android 也能编）
-snow = "0.10"
+# 数据面 v2：Noise IKpsk2。
+# - 钉住 =0.10.0：0.10 系列后来换过底层（digest 0.11 / aes-gcm 0.11），
+#   不钉住会让 CI 解析出一套本地没验证过的依赖。
+# - 显式关掉 AES：我们只用 ChaCha20-Poly1305，不必把 aes/ctr/ghash 拉进构建。
+snow = { version = "=0.10.0", default-features = false, features = [
+    "default-resolver",
+    "use-chacha20poly1305",
+    "use-blake2",
+    "use-sha2",
+    "use-curve25519",
+    "use-getrandom",
+    "std",
+] }
 hkdf = "0.12"
 blake2 = "0.10"
 x25519-dalek = { version = "2", features = ["static_secrets"] }

@@ -52,10 +52,7 @@ pub fn mac1_eq(a: &[u8; MAC1_LEN], b: &[u8]) -> bool {
     if b.len() != MAC1_LEN {
         return false;
     }
-    let mut diff = 0u8;
-    for i in 0..MAC1_LEN {
-        diff |= a[i] ^ b[i];
-    }
+    let diff = a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y));
     diff == 0
 }
 

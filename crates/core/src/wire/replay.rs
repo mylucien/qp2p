@@ -80,11 +80,14 @@ fn shift_left(bits: &mut [u64; WORDS], n: usize) {
     let words = n / 64;
     let bits_in_word = n % 64;
 
+    if words >= WORDS {
+        bits.fill(0);
+        return;
+    }
     if words > 0 {
-        for i in (words..WORDS).rev() {
-            bits[i] = bits[i - words];
-        }
-        for slot in bits.iter_mut().take(words) {
+        // 按整字搬移：低位补 0
+        bits.copy_within(words..WORDS, 0);
+        for slot in bits[WORDS - words..].iter_mut() {
             *slot = 0;
         }
     }
