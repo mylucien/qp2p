@@ -2997,6 +2997,9 @@ export class NetworkRoom {
     // 一台端口频繁变化的设备每重连一次就注册一次，`moved` 恒为 true，
     // 没有这道闸就是每 3 秒广播一次，把全网钉在 3 秒轮询档。
     this.onlineAnnounced = new Map();
+    // 候选推送的时间戳，与 peer_online 的节流分开：刚注册过的节点 60 秒内
+    // 不允许广播 peer_online，但换了地址必须立刻告诉对端。
+    this.candidatePushedAt = new Map();
     // 由 loadNet 每次请求重设：请求带来的网络上下文是否已经过期 / 属于已删除的网络
     this.stale = false;
     this.gone = false;
@@ -4306,13 +4309,20 @@ export class NetworkRoom {
     }
     const candidates = parsed.candidates;
     if (candidates.length === 0) return;
+
+    const att = this.attachment(ws);
+    const prev = Array.isArray(att.candidates) ? att.candidates : [];
+    // 没变就什么都不做（客户端可能周期性重报同一批地址）
+    if (JSON.stringify(prev) === JSON.stringify(candidates)) return;
     this.updateAttachment(ws, { candidates });
 
+    // 1 秒防抖：挡住「一个客户端每秒刷十次 update」。与 peer_online 的
+    // ONLINE_ANNOUNCE_MS 分开算——刚注册过的节点 60 秒内不能广播，
+    // 但换了地址必须让对端马上知道。
     const now = Date.now();
-    const gap = Number(this.env.ONLINE_ANNOUNCE_MS ?? ONLINE_ANNOUNCE_MS);
-    const last = this.onlineAnnounced.get(nodeId) ?? 0;
-    if (gap > 0 && now - last < gap) return;
-    this.onlineAnnounced.set(nodeId, now);
+    const last = this.candidatePushedAt.get(nodeId) ?? 0;
+    if (now - last < 1000) return;
+    this.candidatePushedAt.set(nodeId, now);
     const node = this.getNode(nodeId);
     this.announceCandidates(nodeId, node?.name, candidates);
   }
