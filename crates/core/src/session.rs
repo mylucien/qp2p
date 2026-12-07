@@ -1435,6 +1435,8 @@ impl Session {
                         nat,
                         wanted_ip,
                         announce_next,
+                        // v2 数据面接进会话之前，这里还没有 X25519 身份
+                        None,
                     )
                     .await
                 {

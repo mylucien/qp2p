@@ -123,6 +123,9 @@ pub struct PeerInfo {
     pub nat_type: String,
     #[serde(default)]
     pub tls_fp: String,
+    /// 数据面 v2 的 X25519 静态公钥（hex）。空 = 对端没有 v2 数据面。
+    #[serde(default)]
+    pub x25519: String,
     #[serde(default)]
     pub candidates: Vec<String>,
     #[serde(default)]
@@ -450,6 +453,7 @@ impl SignalClient {
         nat_type: &str,
         virtual_ip: Option<std::net::Ipv4Addr>,
         announce: bool,
+        wire_key: Option<(&[u8; 32], &str)>,
     ) -> Result<RegisterReply> {
         let node_id = identity.node_id();
         let mut body = Map::new();
@@ -472,6 +476,12 @@ impl SignalClient {
         // 只在需要时带：服务端据此在候选没变时也广播一次 peer_online
         if announce {
             body.insert("announce".into(), Value::Bool(true));
+        }
+        // 数据面 v2 的 X25519 公钥 + 它的 Ed25519 绑定签名。
+        // 不带也能注册（老服务端 / 还没迁移完），只是这个节点没有 v2 数据面。
+        if let Some((pubkey, sig)) = wire_key {
+            body.insert("x25519".into(), Value::String(hex::encode(pubkey)));
+            body.insert("xsig".into(), Value::String(sig.to_string()));
         }
 
         let value = self

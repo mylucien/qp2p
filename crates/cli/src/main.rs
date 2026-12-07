@@ -1194,6 +1194,8 @@ async fn cmd_up(args: &[String]) -> Result<()> {
             wanted_ip,
             // 一次性 join 没有"换网重报"的语义，不需要强制广播
             false,
+            // 一次性 join 不建隧道，也就没有 X25519 身份要绑定
+            None,
         )
         .await
     {

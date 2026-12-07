@@ -42,6 +42,29 @@ impl StaticKeys {
         Ok(Self::from_secret(arr))
     }
 
+    /// 从数据目录读，没有就生成并写下去（权限 0600）。
+    ///
+    /// 私钥落盘的理由不是保密，而是**稳定**：重启就换密钥会让对端缓存的公钥失效，
+    /// 两边要重新走一遍信令才能再握手；隧道也因此每次重启都断一次。
+    pub fn load_or_create(dir: Option<&std::path::Path>) -> Result<Self> {
+        let Some(dir) = dir else {
+            return Ok(Self::generate());
+        };
+        std::fs::create_dir_all(dir)
+            .map_err(|e| anyhow::anyhow!("创建数据目录失败 {}: {e}", dir.display()))?;
+        let path = dir.join("x25519.key");
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(keys) = Self::from_hex(&text) {
+                return Ok(keys);
+            }
+            // 内容坏了就当没有：这份密钥没有备份价值，重建即可
+            let _ = std::fs::remove_file(&path);
+        }
+        let keys = Self::generate();
+        write_secret(&path, &keys.to_hex())?;
+        Ok(keys)
+    }
+
     pub fn to_hex(&self) -> String {
         hex::encode(self.secret)
     }
@@ -68,6 +91,28 @@ pub fn binding_message(node_id: &str, x25519_public: &[u8; 32]) -> Vec<u8> {
     out
 }
 
+/// 私钥写盘：先建只有自己能读的空文件，再写内容。
+///
+/// Windows 上没有 `chmod`，靠的是用户目录本身的 ACL；Linux/Android 上 0600 是硬要求。
+fn write_secret(path: &std::path::Path, hex: &str) -> Result<()> {
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(path)
+            .map_err(|e| anyhow::anyhow!("写 X25519 私钥失败 {}: {e}", path.display()))?;
+        use std::io::Write;
+        file.write_all(hex.as_bytes())
+            .map_err(|e| anyhow::anyhow!("写 X25519 私钥失败 {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -80,6 +125,22 @@ mod tests {
         assert_eq!(keys.secret(), again.secret());
         // 公钥不能等于私钥（低级错误防线）
         assert_ne!(keys.public(), keys.secret());
+    }
+
+    #[test]
+    fn load_or_create_keeps_the_same_key() {
+        let dir = std::env::temp_dir().join(format!(
+            "qp2p-x25519-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let first = StaticKeys::load_or_create(Some(&dir)).expect("首次生成");
+        let again = StaticKeys::load_or_create(Some(&dir)).expect("复用");
+        assert_eq!(first.public(), again.public(), "重启后公钥必须不变");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

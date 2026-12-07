@@ -452,6 +452,8 @@ pub fn prepare(config: StartConfig) -> Result<PreparedInfo> {
                 wanted_ip,
                 // 安卓的换网重报走 session 主循环，这里只是首次注册
                 false,
+                // v2 数据面还没接到安卓（M7 前做），暂不带 X25519 绑定
+                None,
             )
             .await
             .context("向信令服务器注册失败（令牌过期或网络已删除？）")?;
