@@ -208,8 +208,12 @@ mod tests {
         assert!(rx.read_message(8, &ct[..clen], &mut out).is_err());
     }
 
+    /// IKpsk2 的 psk 是在**第二条**消息里混进去的（pattern: `-> e, es, s, ss`，
+    /// `<- e, ee, se, psk`）。所以 responder 用错口令也能解开 msg1——口令不一致
+    /// 要到 initiator 处理 msg2 时才暴露。这也意味着「msg1 的计算成本」防不住
+    /// 不知道口令的人，只能靠 mac1（要先知道 responder 公钥）和限速来挡。
     #[test]
-    fn wrong_psk_fails_to_handshake() {
+    fn wrong_psk_surfaces_on_the_second_message() {
         let a = StaticKeys::generate();
         let b = StaticKeys::generate();
         let pro = prologue("home");
@@ -219,9 +223,19 @@ mod tests {
         let mut init = Handshake::initiator(&a, b.public(), &psk_right, &pro).unwrap();
         let mut resp = Handshake::responder(&b, &psk_wrong, &pro).unwrap();
         let mut buf = [0u8; 256];
-        let n = init.write_message(&[], &mut buf).unwrap();
         let mut payload = [0u8; 256];
-        assert!(resp.read_message(&buf[..n], &mut payload).is_err());
+
+        let n = init.write_message(&[], &mut buf).unwrap();
+        assert!(
+            resp.read_message(&buf[..n], &mut payload).is_ok(),
+            "msg1 还没混入 psk，responder 用错口令也应当能解开"
+        );
+
+        let n2 = resp.write_message(&[], &mut buf).unwrap();
+        assert!(
+            init.read_message(&buf[..n2], &mut payload).is_err(),
+            "psk 不一致必须在 msg2 上暴露"
+        );
     }
 
     #[test]

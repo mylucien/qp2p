@@ -178,6 +178,12 @@
 - **只存内存**，不落盘（除非用户显式选择保存）。
 - **psk 指纹不上报服务端**，服务端无法判断某对端是否设了口令。
 
+> **实现注意**：`IKpsk2` 的 psk 是在**第二条**消息里混入的（`-> e, es, s, ss`，
+> `<- e, ee, se, psk`）。所以 responder 用错口令也能解开第一条消息，口令不一致
+> 要到 initiator 处理第二条时才暴露。这意味着 responder 的 msg1 计算成本挡不住
+> 不知道口令的人——只能靠 **mac1**（必须先知道 responder 的 X25519 公钥）和
+> 握手限速来防 CPU 消耗。限速在 M2 与信令侧一起做。
+
 ### 4.6 socket 与 MTU
 
 - 保留 `quinn-udp` 的 socket 封装：GSO / GRO / `recvmmsg` / `sendmmsg`。
