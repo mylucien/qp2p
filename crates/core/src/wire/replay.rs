@@ -116,7 +116,7 @@ mod tests {
         for c in 1..=100 {
             assert!(w.check_and_update(c), "{c} 应被接受");
         }
-        for c in 100..=1 {
+        for c in (1..=100).rev() {
             assert!(!w.check_and_update(c), "{c} 重放应被拒");
         }
     }

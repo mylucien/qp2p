@@ -175,6 +175,6 @@ fn describe(i: &Incoming) -> &'static str {
     match i {
         Incoming::Data { .. } => "Data",
         Incoming::Handshake { .. } => "Handshake",
-        Incoming::Ignored(reason) => *reason,
+        Incoming::Ignored(reason) => reason,
     }
 }
