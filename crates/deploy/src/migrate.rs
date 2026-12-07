@@ -46,6 +46,12 @@ pub const CHAIN: &[Step] = &[
         tag: "v5",
         new_sqlite_classes: &[],
     },
+    // v6：nodes 表加 x25519 列（数据面 v2 的静态公钥），DO 内注册逻辑也改了。
+    // 同样必须推进标签，否则已有 DO 继续跑旧 schema/旧代码。
+    Step {
+        tag: "v6",
+        new_sqlite_classes: &[],
+    },
 ];
 
 /// 链条上最新的标签。

@@ -15,7 +15,7 @@
  *   只粘代码、不绑 DO 的话，所有业务接口都会返回 503 并提示缺 ROOM。
  */
 
-const VERSION = "2.8.11";
+const VERSION = "2.8.12";
 const TOKEN_PREFIX = "qp2p1_";
 
 const OFFLINE_MS = 150_000; // 超过这个时间没心跳视为离线
@@ -1993,6 +1993,7 @@ function publicNode(node, now, live = null) {
     node_id: node.node_id,
     name: node.name,
     pubkey: node.pubkey,
+    x25519: node.x25519 ?? "",
     virtual_ip: node.virtual_ip,
     nat_type: node.nat_type,
     tls_fp: node.tls_fp,
@@ -2258,6 +2259,17 @@ function signingMessage(op, networkId, ts, nonce, digest) {
 }
 
 
+
+/**
+ * X25519 公钥与 node_id 的绑定原文。
+ *
+ * 必须是**无歧义**的：分隔符固定、node_id 与公钥都是定长十六进制，
+ * 不存在把两个字段挪来挪去还能拼出同一个串的情况。客户端 `wire::keys`
+ * 里有一份完全相同的拼接，改一边就必须改另一边。
+ */
+function x25519Binding(nodeId, pubkeyHex) {
+  return `qp2p-x25519|${nodeId}|${pubkeyHex}`;
+}
 
 async function verifySignature(pubkey, message, sig) {
   const text = String(sig ?? "").toLowerCase();
@@ -2949,6 +2961,8 @@ const ROOM_SCHEMA = [
     node_id      TEXT PRIMARY KEY,
     name         TEXT NOT NULL,
     pubkey       TEXT NOT NULL,
+    -- 数据面 v2 的 X25519 静态公钥（hex 64）。空串 = 老客户端，只有 QUIC 隧道
+    x25519       TEXT NOT NULL DEFAULT '',
     tls_fp       TEXT NOT NULL,
     virtual_ip   TEXT NOT NULL UNIQUE,
     nat_type     TEXT NOT NULL DEFAULT '',
@@ -2958,6 +2972,8 @@ const ROOM_SCHEMA = [
     last_seen    INTEGER NOT NULL,
     first_seen   INTEGER NOT NULL
   )`,
+  // 老库补列：v2 的 X25519 公钥。重复执行会报 duplicate column，外层循环忽略
+  `ALTER TABLE nodes ADD COLUMN x25519 TEXT NOT NULL DEFAULT ''`,
   `CREATE TABLE IF NOT EXISTS reservations (
     ip         TEXT PRIMARY KEY,
     node_id    TEXT NOT NULL,
@@ -3018,7 +3034,15 @@ export class NetworkRoom {
 
   /** 幂等建表并记录 schema_version。结构演进走内部迁移，DO 类名永久冻结。 */
   initSchema() {
-    for (const stmt of ROOM_SCHEMA) this.sql.exec(stmt);
+    for (const stmt of ROOM_SCHEMA) {
+      try {
+        this.sql.exec(stmt);
+      } catch (e) {
+        // 只容忍「列已存在」：ALTER 是给老库补列的，重复执行必然报这个
+        const msg = e instanceof Error ? e.message : String(e);
+        if (!/duplicate column/i.test(msg)) throw e;
+      }
+    }
     const row = this.sql.exec("SELECT v FROM meta WHERE k = 'schema_version'").toArray()[0];
     if (!row) {
       this.sql.exec(
@@ -3400,11 +3424,12 @@ export class NetworkRoom {
 
   putNode(n) {
     this.sql.exec(
-      `INSERT INTO nodes (node_id, name, pubkey, tls_fp, virtual_ip, nat_type, advertise,
+      `INSERT INTO nodes (node_id, name, pubkey, x25519, tls_fp, virtual_ip, nat_type, advertise,
                           candidates, candidates_at, last_seen, first_seen)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(node_id) DO UPDATE SET
          name = excluded.name,
+         x25519 = excluded.x25519,
          tls_fp = excluded.tls_fp,
          virtual_ip = excluded.virtual_ip,
          nat_type = excluded.nat_type,
@@ -3412,7 +3437,7 @@ export class NetworkRoom {
          candidates = excluded.candidates,
          candidates_at = excluded.candidates_at,
          last_seen = excluded.last_seen`,
-      n.node_id, n.name, n.pubkey, n.tls_fp, n.virtual_ip, n.nat_type,
+      n.node_id, n.name, n.pubkey, n.x25519 ?? "", n.tls_fp, n.virtual_ip, n.nat_type,
       n.advertise, n.candidates, n.candidates_at, n.last_seen, n.first_seen,
     );
   }
@@ -3809,6 +3834,31 @@ export class NetworkRoom {
       );
     }
 
+    // 数据面 v2 的 X25519 公钥：可选（老客户端不发）。带了就必须用这个节点的
+    // Ed25519 身份把它签住，否则任何人都能替别人的 node_id 挂一把自己的公钥，
+    // 再冒充它对端接走流量。绑定的原文见 x25519Binding()。
+    let x25519 = "";
+    const rawX = body.x25519 === undefined || body.x25519 === null ? "" : String(body.x25519).toLowerCase();
+    if (rawX !== "") {
+      if (!/^[0-9a-f]{64}$/.test(rawX)) {
+        return err(400, "invalid_x25519", "x25519 必须是 64 位十六进制（32 字节 X25519 公钥）");
+      }
+      const xsig = String(body.xsig ?? "").toLowerCase();
+      if (!/^[0-9a-f]{128}$/.test(xsig)) {
+        return err(400, "invalid_xsig", "xsig 必须是 128 位十六进制（Ed25519 签名）");
+      }
+      // verifySignature 成功返回 null、失败返回原因串（不是布尔）
+      const badBinding = await verifySignature(pubkey, x25519Binding(nodeId, rawX), xsig);
+      if (badBinding) {
+        return err(
+          403,
+          "bad_x25519_binding",
+          `xsig 没有把这个 X25519 公钥绑到该 node_id：${badBinding}`,
+        );
+      }
+      x25519 = rawX;
+    }
+
     const now = Date.now();
     // join / register 幂等：不占 nonce（省两次写入），与 legacy 一致
     const bad = await this.verifyReq({
@@ -3884,6 +3934,8 @@ export class NetworkRoom {
       node_id: nodeId,
       name: String(body.name ?? existing?.name ?? nodeId.slice(0, 8)).slice(0, 48),
       pubkey,
+      // 没带就沿用上次的：老客户端（或暂时不带）不该把已有绑定抹掉
+      x25519: x25519 || String(existing?.x25519 ?? ""),
       tls_fp: String(body.tls_fp ?? existing?.tls_fp ?? "").slice(0, 128),
       virtual_ip: virtualIp,
       nat_type: String(body.nat_type ?? existing?.nat_type ?? "unknown").slice(0, 16),
@@ -3908,6 +3960,7 @@ export class NetworkRoom {
     const needsWrite =
       !existing ||
       existing.name !== record.name ||
+      (existing.x25519 ?? "") !== record.x25519 ||
       existing.virtual_ip !== record.virtual_ip ||
       existing.nat_type !== record.nat_type ||
       existing.tls_fp !== record.tls_fp ||
