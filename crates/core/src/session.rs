@@ -22,32 +22,24 @@ use crate::signal::client::{Event, PeerInfo, SignalClient, SignalError};
 use crate::signal::ws::{HandshakeRejected, WsItem, WsLink};
 use crate::stun::NatKind;
 
-/// 事件轮询间隔：三档自适应。
+/// 主循环的定时器间隔。协议 v2 起事件只走 WebSocket（服务端推），
+/// 所以这**不是**轮询间隔——它只负责「没有事件时也要做的家务」：
+/// 拨号、重注册、端点刷新、扫描链路。事件一到就立刻唤醒循环，不必等它。
 ///
-/// 档位只看"现在有没有值得抢时间的事"，而不是"还有没有人没连上"：
-/// - **HOT 3 秒**：只在刚发生了值得抢时间的事之后的 [`HOT_WINDOW`] 内——
-///   启动、收到对端上线/撮合请求、链路刚断、TUN 来包唤醒、公网映射变化。
-/// - **WARM 20 秒**：还有在线且值得尝试的对端没连上；或者一个对端都还不认识（等人加入）；
-///   或者全连上了但数据面还在用。
-/// - **COLD 60 秒**：全连上且数据面空闲，或休眠。
+/// - ACTIVE：还有在线却没连上的对端，要按各自的退避重拨
+/// - IDLE：都连上了，只等维护
+/// - SLEEP：空闲断链后休眠，保留最低频的看护
 ///
-/// 旧版本"只要有一个对端没连上就永远 3 秒"：一台关机的对端，就能让每个在线节点
-/// 每天白打 2.9 万次请求（Workers 免费额度 10 万/日）。
-const POLL_HOT: Duration = Duration::from_secs(3);
-const POLL_WARM: Duration = Duration::from_secs(20);
-const POLL_COLD: Duration = Duration::from_secs(60);
-/// 事件触发后保持高频轮询的时长。
-const HOT_WINDOW: Duration = Duration::from_secs(45);
-/// 同一对端两次把轮询拉进 HOT 的最小间隔。
+/// 旧版本这里是 3/20/60 三档轮询，一台抖动设备能把全网钉在 3 秒档
+/// （线上实测 1184 次/小时）；v2 之后服务端只推事件，这套机制整体删除。
+const TICK_ACTIVE: Duration = Duration::from_secs(5);
+const TICK_IDLE: Duration = Duration::from_secs(30);
+const TICK_SLEEP: Duration = Duration::from_secs(60);
+/// 同一对端两次 `peer_online` 之间，允许它清掉退避与冷却的最小间隔。
 ///
-/// 一处端口频繁变化的设备每重连一次就广播一次 `peer_online`。没有这道闸，
-/// 每个对端每收到一次就续一次 [`HOT_WINDOW`]，全网永远停在 3 秒档（线上实测
-/// 1184 次/小时，≈3.04 秒一次）。
-///
-/// 真正的「从离线回来」走的是另一条路（`was_online == false`），不受这道闸限制，
-/// 所以唤醒、换网这类该抢时间的场景照旧立刻进 HOT。这里只拦「本来就在线、
-/// 只是又在抖」的重复广播。取 5 分钟：抖动设备的广播基本被吃掉，
-/// 请求量回落到 WARM 档的水平（约 180 次/小时）。
+/// 服务端已经把重复广播节流到 60 秒一次，但一台反复换端口的设备仍会
+/// 隔一阵就报一次到。没有这道闸，每次广播都清 fails/冷却 = 无限快速重拨。
+/// 真正的「从离线回来」走另一条路（`was_online == false`），不受限制。
 const ONLINE_EVT_GAP: Duration = Duration::from_secs(300);
 /// 兜底的重新注册间隔。
 ///
@@ -63,11 +55,10 @@ const REGISTER_EVERY_WS: Duration = Duration::from_secs(7200);
 /// 一个都连不上时，重新做 STUN 的间隔。
 const RENEW_EVERY: Duration = Duration::from_secs(600);
 
-/// 断路器窗口：这段时间内连续失败够次数就退回轮询。
-const WS_FAIL_WINDOW: Duration = Duration::from_secs(120);
-/// 窗口内的失败次数上限。
-const WS_FAIL_LIMIT: usize = 3;
-/// 退回轮询后隔多久再试长连接。
+/// 服务端明确说"没有 Durable Object"之后，隔多久再探一次。
+///
+/// 协议 v2 没有轮询可退，这种情况只能退成"主动连、唤不醒"。
+/// 仍然按小时级退避去探：服务端升级后要能自动恢复。
 const WS_RETRY: Duration = Duration::from_secs(300);
 /// 休眠满这么久就断开长连接（手机省电）。
 const WS_SLEEP_AFTER: Duration = Duration::from_secs(60);
@@ -78,8 +69,6 @@ const RENEW_MIN: Duration = Duration::from_secs(30);
 const RENEW_AFTER_STREAK: u32 = 3;
 /// 没有任何直连时，周期 STUN 保活连续这么多轮零回应，说明映射或网络已经死了。
 const STUN_MISS_RENEW: u32 = 3;
-/// 数据面静默多久算「彻底空闲」。
-const IDLE_AFTER: Duration = Duration::from_secs(120);
 
 /// 对一个"在线却连不上"的对端：首轮连续失败几次后进入冷却。
 const COOL_AFTER_FIRST: u32 = 6;
@@ -141,35 +130,25 @@ pub struct SessionConfig {
 }
 
 /// 事件源的选择。
+///
+/// 协议 v2 起事件**只能**由 WebSocket 推送：轮询（`/v1/events`）连同 3/20/60
+/// 三档一起删除了。这个枚举只为兼容旧配置而保留——`Never` 会被当成
+/// "长连接不可用"处理并给出提示，而不是真的去轮询。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WsMode {
-    /// 先试长连接，连续失败就退回轮询，过一阵再探测（默认）。
+    /// 自动（默认）。和 `Always` 行为一致：连不上就按退避重连。
     Auto,
-    /// 只用长连接：连不上就一直按退避重试，不退回轮询。
+    /// 强制长连接。
     Always,
-    /// 只用轮询。
+    /// 旧配置里的"只用轮询"。v2 已无轮询，按长连接运行并提示用户。
     Never,
 }
 
 impl WsMode {
-    /// 允不允许用长连接（`Never` 之外的两种都允许起一条）。
+    /// 这个节点要不要起长连接。只有唯一的例外是旧配置写了 `poll`。
     fn wants_ws(self) -> bool {
         !matches!(self, WsMode::Never)
     }
-
-    /// 连不上时要不要退回轮询。强制模式不退回：那是用户明确要求的。
-    fn falls_back(self) -> bool {
-        matches!(self, WsMode::Auto)
-    }
-}
-
-/// 该不该从长连接退回轮询。
-///
-/// `unsupported` 表示服务端明确说"没有 Durable Object"（HTTP 501）——这不是
-/// "连不上"，是"没这个功能"，任何模式都必须退回轮询，否则连事件源都没有。
-/// 其余失败只有 `auto` 模式才降级，`always` 会继续按短退避重连。
-fn should_fall_back(mode: WsMode, unsupported: bool, failures: usize) -> bool {
-    unsupported || (mode.falls_back() && failures >= WS_FAIL_LIMIT)
 }
 
 /// 后台 WS 任务往主循环送的东西。
@@ -349,17 +328,21 @@ struct PeerState {
     cool_until: Option<Instant>,
     /// 已经冷却过几轮，决定下一次冷却多久
     cool_count: u32,
+    /// 对端最近一次报出来的候选地址（`punch_info` / 注册回包）。
+    ///
+    /// 只用于「对端换了地址、还没连上」时立刻发探针；拨号本身仍走撮合，
+    /// 服务端每次读它那边最新的候选，不依赖这份缓存。
+    candidates: Vec<SocketAddr>,
     /// 对端以 `duplicate` 拒掉我们刚建的连接后，退避到这个时刻之前不再拨。
     ///
     /// 和 `cool_until` 分开记：这不是「打不通」，而是对端还留着自己认为可用的
     /// 链路，不该攒 `fails`、也不该进冷却。
     refused_until: Option<Instant>,
-    /// 上一次因为这台对端上报 `peer_online` 把轮询拉到 HOT 的时刻。
+    /// 上一次因为这台对端上报 `peer_online` 而清掉退避 / 冷却的时刻。
     ///
-    /// 一台端口频繁变化的设备每重连一次就会广播一次 `peer_online`。没有这个时间戳，
-    /// 每个对端每次收到都续一次 [`HOT_WINDOW`]，全网就永远停在 3 秒档——线上实测
-    /// 1184 次/小时（≈3.04 秒一次）就是这么来的。
-    hot_at: Option<Instant>,
+    /// 一台端口频繁变化的设备每重连一次就广播一次。没有这道闸，
+    /// 每次广播都清 fails/冷却 = 无限快速重拨（线上 1184 次/小时那次就是它）。
+    online_at: Option<Instant>,
 }
 
 impl PeerState {
@@ -387,8 +370,9 @@ impl PeerState {
             fails: 0,
             cool_until: None,
             cool_count: 0,
+            candidates: Vec::new(),
             refused_until: None,
-            hot_at: None,
+            online_at: None,
         }
     }
 
@@ -596,48 +580,30 @@ fn apply_peer_list(table: &mut HashMap<String, PeerState>, list: &[PeerInfo]) ->
     ListChange { new_online }
 }
 
-/// 选轮询档位用的输入。
-struct PollInputs {
+/// 主循环定时器的档位输入。
+struct TickInputs {
     sleeping: bool,
-    /// 还在 [`HOT_WINDOW`] 内
-    hot: bool,
     /// 有在线、没在冷却、却没连上的对端
     wanted_unconnected: bool,
-    /// 一个对端都还不认识（等人加入）
-    alone: bool,
-    /// 数据面已经静默 [`IDLE_AFTER`] 以上
-    idle: bool,
 }
 
-fn poll_interval(i: &PollInputs) -> Duration {
+/// 没有事件时，过多久做一轮家务（拨号、重注册、端点刷新）。
+///
+/// 事件是推来的，所以这里不需要"抢时间"的概念：真有事会立刻被叫醒。
+fn tick_interval(i: &TickInputs) -> Duration {
     if i.sleeping {
-        // 休眠时只保留最低频的轮询：新节点加入最多晚 60 秒发现
-        POLL_COLD
-    } else if i.hot {
-        POLL_HOT
-    } else if i.wanted_unconnected || i.alone {
-        POLL_WARM
-    } else if i.idle {
-        POLL_COLD
+        TICK_SLEEP
+    } else if i.wanted_unconnected {
+        TICK_ACTIVE
     } else {
-        POLL_WARM
+        TICK_IDLE
     }
-}
-
-/// 信令连续出错时的轮询退避：10、20、40、80、160、300 秒（封顶）。
-fn error_backoff(streak: u32) -> Duration {
-    if streak == 0 {
-        return Duration::ZERO;
-    }
-    let secs = 10u64 << (streak - 1).min(5);
-    Duration::from_secs(secs.min(300))
 }
 
 /// 注册失败后的重试间隔：60 → 120 → 240 → 480 → 600 秒（封顶）。
 ///
-/// 和 [`error_backoff`] 分开：那条管「整个信令都不通」，会连带停掉拨号；
-/// 注册失败常常只是这一条路径被拒（DO 短暂 503），事件轮询还在跑、直连还在用，
-/// 不该按同一个节奏退。
+/// 注册是 HTTP 请求，和长连接是两条独立的路径：长连接好好连着的时候
+/// 注册也可能失败（DO 短暂 503）。直连还在用，不该因为注册失败就去动它。
 fn register_retry_gap(fails: u32) -> Duration {
     let exp = fails.saturating_sub(1).min(4);
     Duration::from_secs(60 * (1u64 << exp)).min(Duration::from_secs(600))
@@ -933,16 +899,14 @@ impl Session {
 
         let mut cursor: i64 = 0;
 
-        // 事件源：WebSocket 长连接或轮询，两者产出的 Event 完全同构。
-        // `ws_run` 为 Some 表示此刻用长连接，None 表示轮询——断路器、休眠、
-        // 探测重试都只改这一个状态，下游的事件处理不分叉。
+        // 事件源只有 WebSocket。`ws_run` 为 None 表示此刻没有长连接
+        // （休眠断开了、或者服务端没有 DO），这时收不到任何事件。
         let mut ws_run: Option<WsRun> = None;
-        // 断路器退回轮询后，到点再试长连接
+        // 到点再试长连接（只在"服务端没有 DO"和休眠唤醒后用）
         let mut ws_retry_at: Option<Instant> = None;
-        // 窗口内的失败时刻（连上就清空）
-        let mut ws_failed: Vec<Instant> = Vec::new();
-        // 退回轮询后的探测间隔：每失败一次翻倍，最多 1 小时。
-        // 旧服务端（没有 DO）上这是每天 20 多次 501，而不是每 5 分钟一次。
+        // 断开起始时刻：断超过一分钟才需要补一次全量注册
+        let mut ws_down_since: Option<Instant> = None;
+        // 服务端没有 DO 时的探测间隔：每失败一次翻倍，最多 1 小时。
         let mut ws_retry_delay = WS_RETRY;
         // "服务端没有 DO"只提示一次，之后每轮探测失败不再刷屏
         let mut ws_unsupported_notified = false;
@@ -954,30 +918,28 @@ impl Session {
 
         if ws_mode.wants_ws() {
             ws_run = Some(start_ws(&client, &identity, cursor));
-            self.notify.say(match ws_mode {
-                WsMode::Always => "· 信令走 WebSocket 长连接（强制，连不上会一直重试）",
-                _ => "· 优先用 WebSocket 长连接；不可用时自动退回轮询",
-            });
+            self.notify
+                .say("· 信令走 WebSocket 长连接（事件由服务端推送）");
+        } else {
+            // 旧配置写了 signal.transport = poll。v2 没有轮询了，
+            // 硬按长连接跑，但要说清楚这不是它要的行为。
+            ws_run = Some(start_ws(&client, &identity, cursor));
+            self.notify.say(
+                "⚠ 配置里写的是轮询（signal.transport = poll），但协议 v2 起事件只能由长连接推送",
+            );
+            self.notify
+                .say("  已按长连接运行；把它改回 ws 或 auto 可以消掉这条提示。");
         }
 
         let mut last_register = Instant::now();
         let mut last_renew = Instant::now();
         let mut last_error = String::new();
-        // 信令连续出错的轮数：用来退避轮询、暂停拨号与注册
-        let mut err_streak: u32 = 0;
-        // 注册连续失败次数：单独记，不并进 `err_streak`。
-        //
-        // 两者语义不同：`err_streak` 管「整个信令都不通」（它会让主循环停掉拨号和
-        // 注册），而注册失败可能只是这一条路径被拒（比如 DO 短暂 503），事件轮询
-        // 还是通的。并进 `err_streak` 会让本来能用的直连被无谓地停掉。
+        // 注册连续失败次数。注册是 HTTP 请求，和长连接是两条独立的路：
+        // 长连接好好连着时注册也可能失败（DO 短暂 503），所以单独退避。
         //
         // 以前这里完全没有计数：失败只打一条 debug，然后把 `last_register` 拨回
         // 60 秒前重试——DO 持续抛错时就是每 60 秒一次、无限打、还不告诉用户。
         let mut register_fails: u32 = 0;
-        // 高频轮询窗口：只有刚发生了值得抢时间的事才打开
-        let mut hot_until = Instant::now() + HOT_WINDOW;
-        // 上一轮的直连数：变少了说明链路刚断，要抢时间重连
-        let mut last_live: usize = 0;
         let mut seen_generation = self.engine.read().await.stun_generation();
 
         // TUN 收到"目标没连上"的包时会往这里塞一个虚拟地址：
@@ -990,7 +952,7 @@ impl Session {
             mesh.set_notice(move |message| notify.say(message));
         }
         let mut forced: Option<WakeReq> = None;
-        // 空闲断链之后进入休眠：不主动拨号、也不高频轮询，等 TUN 里有包再来叫醒
+        // 空闲断链之后进入休眠：不主动拨号，等 TUN 里来包再叫醒
         let mut sleeping = false;
         // 上一轮是否有直连：用来识别"原本连着、现在全断了"（多半是换网）
         let mut had_links = false;
@@ -1005,7 +967,7 @@ impl Session {
             // 本轮是否需要马上重新登记（事件、STUN 观测都可能置位）
             let mut need_register = false;
 
-            // 0) 到点就（重新）试长连接：断路器退避结束、或者休眠被唤醒。
+            // 0) 到点就（重新）试长连接：服务端不支持时的探测退避到点、或者休眠被唤醒。
             //    休眠期间不重连——刚为省电断开的连接不能立刻又建回来。
             if ws_run.is_none() && ws_mode.wants_ws() && !sleeping {
                 let due = ws_retry_at.is_none_or(|t| Instant::now() >= t);
@@ -1016,14 +978,14 @@ impl Session {
                 }
             }
 
-            // 1) 取事件：对端请求撮合时，服务端会往这里塞 punch_request；
-            //    对端上线 / 换地址时会塞 peer_online 广播。
-            //    WS 模式下这些事件是推来的，主循环只负责把队列掏空。
+            // 1) 取事件。协议 v2 起事件**只**由服务端推：没有轮询路径，
+            //    长连接断了就只有重连这一条路（下面 1.2 处理）。
             let mut ws_failure: Option<String> = None;
-            // 服务端明说没有 DO：一次就降级，不用攒失败次数
+            // 服务端明说没有 DO（HTTP 501）：长连接用不了，本节点从此只能主动连
             let mut ws_unsupported = false;
-            let fetched: Result<Vec<Event>, anyhow::Error> = match ws_run.as_mut() {
-                Some(run) => {
+            let mut events: Vec<Event> = Vec::new();
+            if let Some(run) = ws_run.as_mut() {
+                {
                     // 上一轮用来唤醒循环的那条也要一起处理（见 Wake::Ws 的注释）
                     let mut items: Vec<WsFeed> = ws_early.take().into_iter().collect();
                     while let Ok(item) = run.rx.try_recv() {
@@ -1033,15 +995,20 @@ impl Session {
                     let mut batch = Vec::new();
                     for item in items {
                         match item {
-                            WsFeed::Event(event) => batch.push(event),
+                            WsFeed::Event(event) => events.push(event),
                             WsFeed::Online => {
                                 if !ws_up {
                                     ws_up = true;
                                     tracing::info!("[session] 信令长连接已建立");
                                 }
-                                ws_failed.clear();
-                                // 连上了就把探测间隔复位，下次断了还从 5 分钟起
-                                ws_retry_delay = WS_RETRY;
+                                // 断了一阵才连回来：断线期间的 peer_online 可能已被
+                                // 服务端清掉（事件 TTL 5 分钟），补一次全量同步。
+                                if ws_down_since
+                                    .is_some_and(|t| t.elapsed() >= Duration::from_secs(60))
+                                {
+                                    need_register = true;
+                                }
+                                ws_down_since = None;
                             }
                             WsFeed::Kick(reason) => {
                                 self.notify.say(&format!(
@@ -1056,6 +1023,12 @@ impl Session {
                                     tracing::info!(
                                         "[session] 信令长连接断开（code={code} {reason}），后台自动重连"
                                     );
+                                    self.notify.say(&format!(
+                                        "⚠ 信令长连接被关闭（code={code} {reason}），正在自动重连"
+                                    ));
+                                    self.notify.say(
+                                        "  断开期间本节点只能主动连出去，对端无法唤醒它。直连不受影响。",
+                                    );
                                 } else {
                                     tracing::debug!("[session] WS 关闭 code={code} {reason}");
                                 }
@@ -1067,6 +1040,12 @@ impl Session {
                                     tracing::info!(
                                         "[session] 信令长连接断开：{message}，后台自动重连"
                                     );
+                                    self.notify.say(&format!(
+                                        "⚠ 信令长连接断开（{message}），正在自动重连"
+                                    ));
+                                    self.notify.say(
+                                        "  断开期间本节点只能主动连出去，对端无法唤醒它。直连不受影响。",
+                                    );
                                 } else {
                                     tracing::debug!("[session] WS 断开：{message}");
                                 }
@@ -1077,7 +1056,7 @@ impl Session {
                                 ws_up = false;
                             }
                             WsFeed::Fatal(message) => {
-                                // 令牌被换掉 / 网络被删：和轮询模式的处理保持一致
+                                // 令牌被换掉 / 网络被删：和注册路径的处理保持一致
                                 self.notify.say(&format!("⚠ 加入令牌被拒绝：{message}"));
                                 self.notify.say(
                                     "  现有直连还能用，但新节点连不上来了。重新加入：qp2p join <新令牌>",
@@ -1095,16 +1074,11 @@ impl Session {
                             }
                         }
                     }
-                    Ok(batch)
                 }
-                None => client.events(&identity, cursor).await.map(|reply| {
-                    cursor = reply.cursor;
-                    reply.events
-                }),
-            };
+            }
 
-            match fetched {
-                Ok(events) => {
+            {
+                {
                     for event in events {
                         // WS 模式下 cursor 靠事件自带 seq 推进，重连时当 since 用
                         if event.seq > cursor {
@@ -1137,52 +1111,75 @@ impl Session {
                                     });
                                 let label =
                                     event.str("from_name").unwrap_or("未知节点").to_string();
-                                // 对方马上要打进来：这段时间要尽快应答后续事件
-                                hot_until = Instant::now() + HOT_WINDOW;
 
-                                let engine = self.engine.clone();
-                                let peers = self.peers.clone();
-                                let mesh = self.mesh.clone();
-                                let notify = self.notify.clone();
-                                let answers = self.answers.clone();
-                                let punching = self.punching.clone();
-                                let my_id = node_id.to_string();
-                                let key = from.to_string();
-                                // 候选签名：同一批候选的重复请求要跳过，
-                                // 换网后的新候选要能把旧应答叫停。
-                                let sig = {
-                                    let mut v = addrs.clone();
-                                    v.sort();
-                                    v.iter()
-                                        .map(|a| a.to_string())
-                                        .collect::<Vec<_>>()
-                                        .join(",")
+                                spawn_answer(
+                                    self.engine.clone(),
+                                    self.peers.clone(),
+                                    self.mesh.clone(),
+                                    self.notify.clone(),
+                                    self.answers.clone(),
+                                    self.punching.clone(),
+                                    node_id.to_string(),
+                                    from,
+                                    label,
+                                    ip,
+                                    addrs,
+                                    "punch_request",
+                                );
+                            }
+                            // 对端换了地址（按需 STUN 之后映射变了、v6 临时地址轮换）：
+                            // 记下新候选；没连上的话立刻按这批地址发探针，别等下一轮拨号
+                            // 再去撮合一次。已连着的就只记地址——它换端口说明它那边变了，
+                            // 那边会自己重新打洞，现在打断一条好链路没有意义。
+                            "punch_info" => {
+                                let Some(from) = event.str("from").and_then(NodeId::parse) else {
+                                    continue;
                                 };
-                                tokio::spawn(async move {
-                                    let Some(slot) = claim_answer(&answers, &key, &sig) else {
-                                        tracing::debug!(
-                                            "[session] 已经在应答 {key}（候选未变），跳过重复的 punch_request"
-                                        );
-                                        return;
-                                    };
-                                    // 新请求会 fire 旧槽位：旧任务在打洞窗口里醒来，
-                                    // 把端点让给新候选，而不是占着 node_id 空转 35 秒。
-                                    // 取消只覆盖打洞本身，`on_connected` 一旦开始就不可取消。
-                                    answer_punch(
-                                        engine,
-                                        peers,
-                                        mesh,
-                                        notify,
-                                        punching,
-                                        my_id,
-                                        from,
-                                        label,
-                                        ip,
-                                        addrs,
-                                        slot.cancel_handle(),
-                                    )
-                                    .await;
-                                });
+                                if from.to_string() == node_id.as_str() {
+                                    continue;
+                                }
+                                let addrs: Vec<SocketAddr> = event
+                                    .strings("candidates")
+                                    .iter()
+                                    .filter_map(|c| c.parse().ok())
+                                    .collect();
+                                if addrs.is_empty() {
+                                    continue;
+                                }
+                                let label = event.str("name").unwrap_or("未知节点").to_string();
+                                let connected = {
+                                    let mut table = self.peers.lock().await;
+                                    let state =
+                                        table.entry(from.to_string()).or_insert_with(|| {
+                                            PeerState::from_parts(
+                                                label.clone(),
+                                                None,
+                                                String::new(),
+                                            )
+                                        });
+                                    state.candidates = addrs.clone();
+                                    state.connected
+                                };
+                                if connected {
+                                    tracing::debug!(
+                                        "[session] {label} 换了候选地址，已连着就先不动这条链路"
+                                    );
+                                    continue;
+                                }
+                                spawn_answer(
+                                    self.engine.clone(),
+                                    self.peers.clone(),
+                                    self.mesh.clone(),
+                                    self.notify.clone(),
+                                    self.answers.clone(),
+                                    self.punching.clone(),
+                                    node_id.to_string(),
+                                    from,
+                                    label,
+                                    None,
+                                    addrs,
+                                    "punch_info",
+                                );
                             }
                             "peer_online" => {
                                 let Some(id) = event.str("node_id") else {
@@ -1195,14 +1192,12 @@ impl Session {
                                 let label = event.str("name").unwrap_or("").to_string();
                                 let nat = event.str("nat_type").unwrap_or("").to_string();
                                 let mut table = self.peers.lock().await;
-                                let mut wake = false;
                                 match table.get_mut(id) {
                                     Some(state) => {
                                         // 先看它原来是离线还是在线的：只有「真的从离线回来」
-                                        // 才值得清退避、把轮询拉到 HOT。一台端口频繁变化的
-                                        // 设备每 3 秒重连一次就广播一次，以前每次都 mark_online
-                                        // 会把这个对端的 attempts/fails/冷却永远清零，等于
-                                        // 无限快速重拨；同时每次都续 HOT，全网退不出 3 秒档。
+                                        // 才值得清退避。一台端口频繁变化的设备每重连一次
+                                        // 就广播一次，以前每次都 mark_online 会把这个对端的
+                                        // attempts/fails/冷却永远清零，等于无限快速重拨。
                                         let was_online = state.online;
                                         if !label.is_empty() {
                                             state.name = label;
@@ -1213,14 +1208,13 @@ impl Session {
                                         state.nat = nat;
                                         if !was_online {
                                             state.mark_online();
-                                            state.hot_at = Some(Instant::now());
-                                            wake = true;
+                                            state.online_at = Some(Instant::now());
                                         } else if state
-                                            .hot_at
+                                            .online_at
                                             .is_none_or(|t| t.elapsed() >= ONLINE_EVT_GAP)
                                         {
-                                            // 兜底：同一对端这么久没让我们抢过时间了，
-                                            // 就再给一次 HOT 窗口，防止长期停在 WARM。
+                                            // 兜底：同一对端这么久没动过退避了，
+                                            // 就再给一次机会，防止它卡在冷却里出不来。
                                             //
                                             // 顺手把这段时间攒的失败与冷却清掉：服务端已经把
                                             // 重复广播按 60 秒节流，能走到这里说明它是**隔了一阵
@@ -1233,86 +1227,46 @@ impl Session {
                                             state.cool_until = None;
                                             state.refused_until = None;
                                             state.reported = false;
-                                            state.hot_at = Some(Instant::now());
-                                            wake = true;
+                                            state.online_at = Some(Instant::now());
                                         }
                                     }
                                     None => {
                                         // 新认识的对端：一定是第一次上线
                                         let mut state = PeerState::from_parts(label, ip, nat);
-                                        state.hot_at = Some(Instant::now());
+                                        state.online_at = Some(Instant::now());
                                         table.insert(id.to_string(), state);
-                                        wake = true;
                                     }
                                 }
                                 drop(table);
-                                if wake {
-                                    // 它马上会来连我，或者我这一轮就能去连它
-                                    hot_until = Instant::now() + HOT_WINDOW;
-                                }
                             }
                             _ => {}
-                        }
-                    }
-                    if err_streak >= 2 {
-                        // 信令断了一阵子：期间的 peer_online 可能已经被服务端清掉，补一次全量同步
-                        need_register = true;
-                    }
-                    if !last_error.is_empty() {
-                        self.notify.say("· 信令已恢复");
-                        last_error.clear();
-                    }
-                    err_streak = 0;
-                }
-                Err(e) => {
-                    // 令牌被换掉 / 网络被删：再轮询也没有意义
-                    if token_rejected(&e) {
-                        self.notify.say("⚠ 加入令牌已失效（网络被删除，或管理员换了准入密码）。现有直连还能用，但新节点连不上来了。");
-                        return;
-                    }
-                    if error_code(&e) == Some("unknown_node") {
-                        // 服务端已经把本节点清掉了（睡眠 / 离线超过 10 分钟）：
-                        // 马上重新登记。这不是信令故障，不进退避。
-                        need_register = true;
-                    } else {
-                        err_streak = err_streak.saturating_add(1);
-                        // 只在不重复的时候喊一声
-                        let text = format!("{e:#}");
-                        if text != last_error {
-                            self.notify.say(&format!("⚠ 拉取事件失败：{text}"));
-                            last_error = text;
                         }
                     }
                 }
             }
 
-            // 1.2) 断路器：长连接连着失败够次数就退回轮询，过一阵再探
+            // 1.2) 长连接断了。协议 v2 没有轮询可退：没有长连接就等于收不到
+            //      任何撮合请求和上线通知，本节点只能主动往外连，对端唤不醒它。
+            //      后台任务会按自己的退避重连，这里只负责把状态记下来。
             if let Some(reason) = ws_failure {
-                ws_failed.push(Instant::now());
-                ws_failed.retain(|t| t.elapsed() < WS_FAIL_WINDOW);
-                let must_poll = should_fall_back(ws_mode, ws_unsupported, ws_failed.len());
-                if must_poll {
-                    if ws_unsupported && !ws_unsupported_notified {
+                if ws_down_since.is_none() {
+                    ws_down_since = Some(Instant::now());
+                }
+                if ws_unsupported {
+                    // 服务端根本没有 Durable Object：不是「暂时连不上」，是永远没有。
+                    // 任务已经自己退出了，这里按小时级退避去探，服务端升级后能自动恢复。
+                    if !ws_unsupported_notified {
                         ws_unsupported_notified = true;
-                        self.notify.say(&format!(
-                            "· 服务端没有 Durable Object（{reason}），本次只能用轮询；之后每隔一段时间再探一次"
-                        ));
-                    } else if !ws_unsupported {
-                        self.notify.say(&format!(
-                            "⚠ 长连接连续失败（{reason}），改用轮询，{} 分钟后再试",
-                            ws_retry_delay.as_secs() / 60
-                        ));
+                        self.notify
+                            .say(&format!("⚠ 服务端没有 Durable Object（{reason}）"));
+                        self.notify
+                            .say("  要信令服务升到 2.7 以上才能推送事件。在此之前只能主动连出去。");
                     }
-                    // drop 会 abort 后台任务，别让它在轮询期间继续重连
                     ws_run = None;
                     ws_early = None;
-                    // 轮询期间没有长连接；不置位的话下次超时恢复时不会打"已建立"
                     ws_up = false;
                     ws_retry_at = Some(Instant::now() + ws_retry_delay);
                     ws_retry_delay = (ws_retry_delay * 2).min(Duration::from_secs(3600));
-                    ws_failed.clear();
-                    // 断开期间的事件可能已被服务端清理（5 分钟 TTL），补一次全量同步
-                    need_register = true;
                 }
             }
 
@@ -1330,16 +1284,11 @@ impl Session {
                 }
             }
 
-            // 1.6) 直连数变化 + 周期 STUN 保活
+            // 1.6) 周期 STUN 保活（直连数只用来决定谁去刷映射）
             let live_now = {
                 let table = self.peers.lock().await;
                 table.values().filter(|p| p.connected).count()
             };
-            if live_now < last_live && !sleeping {
-                // 链路刚断：对端多半马上会重拨，这段时间要快
-                hot_until = Instant::now() + HOT_WINDOW;
-            }
-            last_live = live_now;
             {
                 let engine = self.engine.read().await;
                 // 有直连时 QUIC 自己的 keepalive 在刷新映射，不必让射频多醒一次
@@ -1348,7 +1297,6 @@ impl Session {
                 if generation != seen_generation {
                     seen_generation = generation;
                     need_register = true;
-                    hot_until = Instant::now() + HOT_WINDOW;
                     tracing::info!("[session] 公网映射变化，重新登记");
                 }
             }
@@ -1358,11 +1306,10 @@ impl Session {
                 // 休眠中不主动连，否则刚断开又立刻拨回去，空闲断链毫无意义
                 if forced.is_some() {
                     sleeping = false;
-                    hot_until = Instant::now() + HOT_WINDOW;
                 }
             }
             // 信令不通时撮合必然失败，别白白打请求、耗电
-            if !sleeping && err_streak < 2 {
+            if !sleeping {
                 let my_symmetric = {
                     let engine = self.engine.read().await;
                     engine.upnp().is_none() && engine.nat_kind() == NatKind::Symmetric
@@ -1451,7 +1398,6 @@ impl Session {
                             }
                             // 换了端口就必须立刻上报，否则对端还拿着旧地址打空炮
                             force_register = true;
-                            hot_until = Instant::now() + HOT_WINDOW;
                             // renew 之后 generation 会变，这里先对齐，免得下一轮重复登记
                             seen_generation = self.engine.read().await.stun_generation();
                         }
@@ -1482,7 +1428,7 @@ impl Session {
             };
             let force_due = force_register
                 && (register_fails == 0 || last_register.elapsed() >= Duration::from_secs(10));
-            if (force_due || last_register.elapsed() >= register_gap) && err_streak < 2 {
+            if force_due || last_register.elapsed() >= register_gap {
                 last_register = Instant::now();
                 let (candidates, fp, nat) = {
                     let engine = self.engine.read().await;
@@ -1521,13 +1467,11 @@ impl Session {
                         // 送出去了才清：失败时保留，下一轮继续带
                         announce_next = false;
                         let mut table = self.peers.lock().await;
-                        if apply_peer_list(&mut table, &reply.peers).new_online {
-                            hot_until = Instant::now() + HOT_WINDOW;
-                        }
+                        if apply_peer_list(&mut table, &reply.peers).new_online {}
                     }
                     Err(e) => {
                         // 令牌被换掉 / 网络被删：再重试一万次也没用，但也不能像
-                        // 事件轮询那样直接 return——现有直连还能用，只是新节点
+                        // 事件通道那样直接 return——现有直连还能用，只是新节点
                         // 连不上来了。提示一次，之后照常按退避重试（用户拿到新
                         // 令牌后要能自动恢复）。
                         if token_rejected(&e) {
@@ -1604,28 +1548,19 @@ impl Session {
                 sleeping_since = None;
             }
 
-            // 6) 等下一轮：按"现在有没有值得抢时间的事"选档位；TUN 来了包就立刻醒
+            // 6) 等下一轮：事件由服务端推来，这个定时器只管家务；TUN 来包立刻醒
             let interval = {
                 let now = Instant::now();
-                let (wanted_unconnected, alone) = {
+                let wanted_unconnected = {
                     let table = self.peers.lock().await;
-                    (
-                        table
-                            .values()
-                            .any(|p| !p.connected && p.online && !p.cooling(now)),
-                        table.is_empty(),
-                    )
+                    table
+                        .values()
+                        .any(|p| !p.connected && p.online && !p.cooling(now))
                 };
-                let idle = self.mesh.as_ref().map(|m| m.idle_for()).unwrap_or_default();
-                poll_interval(&PollInputs {
+                tick_interval(&TickInputs {
                     sleeping,
-                    hot: now < hot_until,
                     wanted_unconnected,
-                    alone,
-                    idle: idle >= IDLE_AFTER,
                 })
-                // 信令出错时只会更慢，不会更快
-                .max(error_backoff(err_streak))
             };
             // 长连接在跑时事件会主动叫醒循环，定时器只当兜底（扫描链路、重注册）
             let wake = match ws_run.as_mut() {
@@ -1672,7 +1607,6 @@ impl Session {
                         }
                     }
                     forced = Some(req);
-                    hot_until = Instant::now() + HOT_WINDOW;
                     // 休眠里断开的长连接：一有流量就立刻接回来
                     ws_retry_at = None;
                 }
@@ -1681,6 +1615,59 @@ impl Session {
 
         self.notify.say("· 会话已停止");
     }
+}
+
+/// 起一个后台任务去应答对端的打洞请求。
+///
+/// 同一对端的**同一批候选**只应答一次（`claim_answer` 按候选签名去重）；
+/// 换网后的新候选会把旧任务叫停，让端点让给新地址。
+#[allow(clippy::too_many_arguments)]
+fn spawn_answer(
+    engine: Arc<RwLock<Engine>>,
+    peers: SharedPeers,
+    mesh: Option<Arc<MeshLinks>>,
+    notify: Notify,
+    answers: Arc<std::sync::Mutex<HashMap<String, Arc<Answer>>>>,
+    punching: Arc<AtomicUsize>,
+    my_id: String,
+    from: NodeId,
+    label: String,
+    ip: Option<Ipv4Addr>,
+    addrs: Vec<SocketAddr>,
+    source: &'static str,
+) {
+    let key = from.to_string();
+    let sig = {
+        let mut v = addrs.clone();
+        v.sort();
+        v.iter()
+            .map(|a| a.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    tokio::spawn(async move {
+        let Some(slot) = claim_answer(&answers, &key, &sig) else {
+            tracing::debug!("[session] 已经在应答 {key}（候选未变），跳过重复的 {source}");
+            return;
+        };
+        // 新请求会 fire 旧槽位：旧任务在打洞窗口里醒来，把端点让给新候选，
+        // 而不是占着 node_id 空转 35 秒。取消只覆盖打洞本身，
+        // `on_connected` 一旦开始就不可取消。
+        answer_punch(
+            engine,
+            peers,
+            mesh,
+            notify,
+            punching,
+            my_id,
+            from,
+            label,
+            ip,
+            addrs,
+            slot.cancel_handle(),
+        )
+        .await;
+    });
 }
 
 /// 对端请求撮合：我们作为 listener 守着，等它打进来。
@@ -2138,22 +2125,13 @@ pub fn token_rejected(error: &anyhow::Error) -> bool {
 mod tests {
     use super::*;
 
-    /// 降级判据：auto 攒够失败才退，always 只有"服务端没这功能"时才退。
+    /// v2 起事件源只有一个：三档轮询连同它的降级判据都删了。
+    /// 旧配置写 `poll` 仍会被读进来，但按长连接跑（`Never` 只影响提示语）。
     #[test]
-    fn fallback_decision() {
-        assert!(!should_fall_back(WsMode::Auto, false, WS_FAIL_LIMIT - 1));
-        assert!(should_fall_back(WsMode::Auto, false, WS_FAIL_LIMIT));
-        assert!(!should_fall_back(WsMode::Always, false, 100));
-        assert!(should_fall_back(WsMode::Always, true, 0));
-        assert!(should_fall_back(WsMode::Auto, true, 0));
-    }
-
-    /// 三种传输方式的语义：auto 允许长连接且会降级，always 不降级，never 不试。
-    #[test]
-    fn ws_mode_semantics() {
-        assert!(WsMode::Auto.wants_ws() && WsMode::Auto.falls_back());
-        assert!(WsMode::Always.wants_ws() && !WsMode::Always.falls_back());
-        assert!(!WsMode::Never.wants_ws() && !WsMode::Never.falls_back());
+    fn ws_is_the_only_event_source() {
+        assert!(WsMode::Auto.wants_ws());
+        assert!(WsMode::Always.wants_ws());
+        assert!(!WsMode::Never.wants_ws());
     }
 
     #[test]
@@ -2198,76 +2176,37 @@ mod tests {
         assert_eq!(state(9).backoff(), Duration::from_secs(60));
     }
 
-    // ---------- 轮询档位 ----------
-
-    fn inputs() -> PollInputs {
-        PollInputs {
-            sleeping: false,
-            hot: false,
-            wanted_unconnected: false,
-            alone: false,
-            idle: false,
-        }
-    }
+    // ---------- 主循环定时器 ----------
 
     #[test]
-    fn unconnected_peer_no_longer_pins_polling_at_hot() {
-        // 旧行为：只要有对端没连上就永远 3 秒。现在要靠"刚发生了事"才进 HOT
-        let wanting = PollInputs {
-            wanted_unconnected: true,
-            ..inputs()
-        };
-        assert_eq!(poll_interval(&wanting), POLL_WARM);
-        let hot = PollInputs {
-            hot: true,
-            wanted_unconnected: true,
-            ..inputs()
-        };
-        assert_eq!(poll_interval(&hot), POLL_HOT);
-    }
-
-    #[test]
-    fn healthy_idle_goes_cold_and_active_stays_warm() {
+    fn tick_is_slow_unless_something_is_waiting() {
+        // 事件是推来的，定时器只管家务：有对端要连才快一点
         assert_eq!(
-            poll_interval(&PollInputs {
-                idle: true,
-                ..inputs()
+            tick_interval(&TickInputs {
+                sleeping: false,
+                wanted_unconnected: true
             }),
-            POLL_COLD
+            TICK_ACTIVE
         );
-        assert_eq!(poll_interval(&inputs()), POLL_WARM);
-    }
-
-    #[test]
-    fn alone_polls_warm_not_hot() {
-        // 网络里只有自己：等别人加入，但没必要每 3 秒问一次
         assert_eq!(
-            poll_interval(&PollInputs {
-                alone: true,
-                idle: true,
-                ..inputs()
+            tick_interval(&TickInputs {
+                sleeping: false,
+                wanted_unconnected: false
             }),
-            POLL_WARM
+            TICK_IDLE
         );
     }
 
     #[test]
-    fn sleeping_is_always_cold_even_inside_hot_window() {
+    fn sleeping_tick_is_the_slowest() {
+        // 休眠时不主动拨号也不该勤快醒来；TUN 来包会立刻叫醒
         assert_eq!(
-            poll_interval(&PollInputs {
+            tick_interval(&TickInputs {
                 sleeping: true,
-                hot: true,
-                wanted_unconnected: true,
-                ..inputs()
+                wanted_unconnected: true
             }),
-            POLL_COLD
+            TICK_SLEEP
         );
-    }
-
-    #[test]
-    fn error_backoff_grows_and_caps_at_five_minutes() {
-        let secs: Vec<u64> = (0..9).map(|n| error_backoff(n).as_secs()).collect();
-        assert_eq!(secs, vec![0, 10, 20, 40, 80, 160, 300, 300, 300]);
     }
 
     /// 注册失败退避：60 起步、翻倍、600 秒封顶。

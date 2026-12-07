@@ -1128,7 +1128,7 @@ async fn cmd_up(args: &[String]) -> Result<()> {
              --dev <名字>      虚拟网卡名，默认 qp2p0\n  \
              --mtu <n>         虚拟网卡 MTU，默认 1400\n  \
              --route <网段>    额外让某个网段走隧道，可重复\n  \
-             --transport <方式> ws（事件由服务端推送，省请求）/ poll（轮询）/ auto（默认=轮询）\n  \
+             --transport <方式> ws（事件由服务端推送，唯一方式）/ auto（默认，等同 ws）\n  \
              --save            把这次给的 --name/--mtu/--dev/--route/--bind/--stun 存进配置\n  \
              --data-dir <dir>  身份目录，默认 ~/.qp2p\n\n             没给的选项会沿用 qp2p config 里保存的值。\n"
         );
@@ -1303,8 +1303,8 @@ async fn cmd_up(args: &[String]) -> Result<()> {
                 .filter(|secs| *secs > 0)
                 .map(Duration::from_secs),
             peers: reply.peers.clone(),
-            // auto（默认）：先试长连接，不可用自动退回轮询
-            // ws：强制长连接，连不上一直重试；poll：只用轮询
+            // v2 起事件只有长连接一种来源。auto 与 ws 等价；
+            // poll 是旧配置的写法，会被当成 ws 并打一条提示（在会话启动时）。
             ws_mode: {
                 let choice = flags
                     .get("transport")

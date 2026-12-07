@@ -220,14 +220,6 @@ impl Event {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct EventsReply {
-    #[serde(default)]
-    pub cursor: i64,
-    #[serde(default)]
-    pub events: Vec<Event>,
-}
-
 /// 管理面看到的一个网络（`qp2p nets`）。
 #[derive(Debug, Clone, Deserialize)]
 pub struct AdminNetwork {
@@ -523,37 +515,6 @@ impl SignalClient {
             .post_signed("/v1/connect", "connect", identity, body)
             .await?;
         serde_json::from_value(value).context("服务端返回的撮合结果格式不对")
-    }
-
-    /// 拉取待处理事件（顺便当心跳）。
-    pub async fn events(&self, identity: &Identity, since: i64) -> Result<EventsReply> {
-        let ts = now_ms();
-        let nonce = random_nonce();
-        let node_id = identity.node_id().to_string();
-
-        let mut body = Map::new();
-        body.insert("node_id".into(), Value::String(node_id.clone()));
-        body.insert("since".into(), Value::from(since));
-        body.insert("ts".into(), Value::from(ts));
-        body.insert("nonce".into(), Value::String(nonce.clone()));
-
-        let digest = body_digest(&Value::Object(body)).context("事件请求无法规范化（内部错误）")?;
-        let message = signing_message("events", &self.network_id, ts, &nonce, &digest);
-        let sig = hex::encode(identity.sign(message.as_bytes()));
-
-        let url = format!(
-            "{}/v1/events?node_id={node_id}&since={since}&ts={ts}&nonce={nonce}&sig={sig}",
-            self.base
-        );
-        let res = self
-            .http
-            .get(&url)
-            .bearer_auth(&self.token)
-            .send()
-            .await
-            .with_context(|| format!("拉取事件失败：连不上 {}", self.base))?;
-        let value = self.read(res).await?;
-        serde_json::from_value(value).context("服务端返回的事件格式不对")
     }
 
     /// 生成 WebSocket 握手地址（`wss://…/v1/ws?…&sig=…`）。
