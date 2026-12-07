@@ -244,6 +244,10 @@ impl WirePeer {
     /// `(服务器 IP, 观测到的公网映射)`，交给 [`crate::stun::classify`]。
     ///
     /// 只问一次、不等重传：启动时问一次够用，周期探测由上层按需再调。
+    ///
+    /// **调用前必须有别的任务在驱动 [`Self::recv`]**（pump 的收包任务就是）：
+    /// 响应由收包循环按 txid 回填，没人收包的话这里只会超时返回空。
+    /// 这也是「STUN 和隧道共用一个 socket」的代价——socket 只有一条读路径。
     pub async fn stun_probe(
         &self,
         servers: &[String],

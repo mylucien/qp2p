@@ -221,9 +221,18 @@ async fn stun_probe_reports_mapping_on_the_same_socket() {
     )
     .await
     .unwrap();
+    // 响应由收包循环按 txid 回填，所以得有人一直在 recv（生产里是 pump 的收包任务）
+    let reader = peer.clone();
+    let pump = tokio::spawn(async move {
+        let mut pkt = vec![0u8; 2048];
+        let mut out = vec![0u8; 2048];
+        while reader.recv(&mut pkt, &mut out).await.is_ok() {}
+    });
+
     let observations = peer
         .stun_probe(&[server_addr.to_string()], Duration::from_secs(2))
         .await;
+    pump.abort();
     assert_eq!(observations.len(), 1, "应当收到一条观测");
     assert_eq!(
         observations[0].1,
