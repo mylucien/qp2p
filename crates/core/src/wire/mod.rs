@@ -6,6 +6,7 @@
 //! M1 只做「LAN 直连」这一段：握手、会话、加解密、漫游。信令接入、TUN 接入、
 //! 按需打洞、IPv6、混淆分别在 M2 / M3 / M5 / M6。
 
+pub mod dir;
 pub mod handshake;
 pub mod header;
 pub mod keys;
