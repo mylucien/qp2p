@@ -34,6 +34,12 @@ pub const CHAIN: &[Step] = &[
         tag: "v3",
         new_sqlite_classes: &[],
     },
+    // v4：DO 内改了四处（peer_online 广播节流、WS 回调兜底、close 不再无条件写、
+    // sweep 改为先删后写）。同样是 DO 内逻辑，必须推进标签重建实例。
+    Step {
+        tag: "v4",
+        new_sqlite_classes: &[],
+    },
 ];
 
 /// 链条上最新的标签。

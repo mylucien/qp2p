@@ -38,6 +38,17 @@ const POLL_WARM: Duration = Duration::from_secs(20);
 const POLL_COLD: Duration = Duration::from_secs(60);
 /// 事件触发后保持高频轮询的时长。
 const HOT_WINDOW: Duration = Duration::from_secs(45);
+/// 同一对端两次把轮询拉进 HOT 的最小间隔。
+///
+/// 一处端口频繁变化的设备每重连一次就广播一次 `peer_online`。没有这道闸，
+/// 每个对端每收到一次就续一次 [`HOT_WINDOW`]，全网永远停在 3 秒档（线上实测
+/// 1184 次/小时，≈3.04 秒一次）。
+///
+/// 真正的「从离线回来」走的是另一条路（`was_online == false`），不受这道闸限制，
+/// 所以唤醒、换网这类该抢时间的场景照旧立刻进 HOT。这里只拦「本来就在线、
+/// 只是又在抖」的重复广播。取 5 分钟：抖动设备的广播基本被吃掉，
+/// 请求量回落到 WARM 档的水平（约 180 次/小时）。
+const ONLINE_EVT_GAP: Duration = Duration::from_secs(300);
 /// 兜底的重新注册间隔。
 ///
 /// 对端上线靠 `peer_online` 广播事件感知、公网映射变化靠周期 STUN 发现，
@@ -343,6 +354,12 @@ struct PeerState {
     /// 和 `cool_until` 分开记：这不是「打不通」，而是对端还留着自己认为可用的
     /// 链路，不该攒 `fails`、也不该进冷却。
     refused_until: Option<Instant>,
+    /// 上一次因为这台对端上报 `peer_online` 把轮询拉到 HOT 的时刻。
+    ///
+    /// 一台端口频繁变化的设备每重连一次就会广播一次 `peer_online`。没有这个时间戳，
+    /// 每个对端每次收到都续一次 [`HOT_WINDOW`]，全网就永远停在 3 秒档——线上实测
+    /// 1184 次/小时（≈3.04 秒一次）就是这么来的。
+    hot_at: Option<Instant>,
 }
 
 impl PeerState {
@@ -371,6 +388,7 @@ impl PeerState {
             cool_until: None,
             cool_count: 0,
             refused_until: None,
+            hot_at: None,
         }
     }
 
@@ -613,6 +631,16 @@ fn error_backoff(streak: u32) -> Duration {
     }
     let secs = 10u64 << (streak - 1).min(5);
     Duration::from_secs(secs.min(300))
+}
+
+/// 注册失败后的重试间隔：60 → 120 → 240 → 480 → 600 秒（封顶）。
+///
+/// 和 [`error_backoff`] 分开：那条管「整个信令都不通」，会连带停掉拨号；
+/// 注册失败常常只是这一条路径被拒（DO 短暂 503），事件轮询还在跑、直连还在用，
+/// 不该按同一个节奏退。
+fn register_retry_gap(fails: u32) -> Duration {
+    let exp = fails.saturating_sub(1).min(4);
+    Duration::from_secs(60 * (1u64 << exp)).min(Duration::from_secs(600))
 }
 
 struct RenewInputs {
@@ -937,6 +965,15 @@ impl Session {
         let mut last_error = String::new();
         // 信令连续出错的轮数：用来退避轮询、暂停拨号与注册
         let mut err_streak: u32 = 0;
+        // 注册连续失败次数：单独记，不并进 `err_streak`。
+        //
+        // 两者语义不同：`err_streak` 管「整个信令都不通」（它会让主循环停掉拨号和
+        // 注册），而注册失败可能只是这一条路径被拒（比如 DO 短暂 503），事件轮询
+        // 还是通的。并进 `err_streak` 会让本来能用的直连被无谓地停掉。
+        //
+        // 以前这里完全没有计数：失败只打一条 debug，然后把 `last_register` 拨回
+        // 60 秒前重试——DO 持续抛错时就是每 60 秒一次、无限打、还不告诉用户。
+        let mut register_fails: u32 = 0;
         // 高频轮询窗口：只有刚发生了值得抢时间的事才打开
         let mut hot_until = Instant::now() + HOT_WINDOW;
         // 上一轮的直连数：变少了说明链路刚断，要抢时间重连
@@ -1158,8 +1195,15 @@ impl Session {
                                 let label = event.str("name").unwrap_or("").to_string();
                                 let nat = event.str("nat_type").unwrap_or("").to_string();
                                 let mut table = self.peers.lock().await;
+                                let mut wake = false;
                                 match table.get_mut(id) {
                                     Some(state) => {
+                                        // 先看它原来是离线还是在线的：只有「真的从离线回来」
+                                        // 才值得清退避、把轮询拉到 HOT。一台端口频繁变化的
+                                        // 设备每 3 秒重连一次就广播一次，以前每次都 mark_online
+                                        // 会把这个对端的 attempts/fails/冷却永远清零，等于
+                                        // 无限快速重拨；同时每次都续 HOT，全网退不出 3 秒档。
+                                        let was_online = state.online;
                                         if !label.is_empty() {
                                             state.name = label;
                                         }
@@ -1167,19 +1211,45 @@ impl Session {
                                             state.virtual_ip = ip;
                                         }
                                         state.nat = nat;
-                                        if !state.connected {
+                                        if !was_online {
                                             state.mark_online();
+                                            state.hot_at = Some(Instant::now());
+                                            wake = true;
+                                        } else if state
+                                            .hot_at
+                                            .is_none_or(|t| t.elapsed() >= ONLINE_EVT_GAP)
+                                        {
+                                            // 兜底：同一对端这么久没让我们抢过时间了，
+                                            // 就再给一次 HOT 窗口，防止长期停在 WARM。
+                                            //
+                                            // 顺手把这段时间攒的失败与冷却清掉：服务端已经把
+                                            // 重复广播按 60 秒节流，能走到这里说明它是**隔了一阵
+                                            // 又主动报了一次到**（多半换了端口）。不清的话，
+                                            // 一台反复换端口的设备会一直卡在 5 分钟冷却里，
+                                            // 只能等冷却自然到期。这里最多 5 分钟清一次，
+                                            // 不会退化成「每次广播都无限重拨」。
+                                            state.attempts = 0;
+                                            state.fails = 0;
+                                            state.cool_until = None;
+                                            state.refused_until = None;
+                                            state.reported = false;
+                                            state.hot_at = Some(Instant::now());
+                                            wake = true;
                                         }
                                     }
                                     None => {
-                                        table.insert(
-                                            id.to_string(),
-                                            PeerState::from_parts(label, ip, nat),
-                                        );
+                                        // 新认识的对端：一定是第一次上线
+                                        let mut state = PeerState::from_parts(label, ip, nat);
+                                        state.hot_at = Some(Instant::now());
+                                        table.insert(id.to_string(), state);
+                                        wake = true;
                                     }
                                 }
-                                // 它马上会来连我，或者我这一轮就能去连它
-                                hot_until = Instant::now() + HOT_WINDOW;
+                                drop(table);
+                                if wake {
+                                    // 它马上会来连我，或者我这一轮就能去连它
+                                    hot_until = Instant::now() + HOT_WINDOW;
+                                }
                             }
                             _ => {}
                         }
@@ -1401,7 +1471,18 @@ impl Session {
             } else {
                 REGISTER_EVERY
             };
-            if (force_register || last_register.elapsed() >= register_every) && err_streak < 2 {
+            // 连续失败时按 60→120→240→480→600 秒退避；成功一次就清零。
+            // `force_register`（候选变了、公网映射变了、断路器补报）不受退避限制：
+            // 那些是「不报就会让对端一直打空炮」的情况，宁可多打一次。但失败之后
+            // 强制也至少隔 10 秒——否则「事件每轮都触发强制」就等于把退避绕过去了。
+            let register_gap = if register_fails == 0 {
+                register_every
+            } else {
+                register_retry_gap(register_fails).min(register_every)
+            };
+            let force_due = force_register
+                && (register_fails == 0 || last_register.elapsed() >= Duration::from_secs(10));
+            if (force_due || last_register.elapsed() >= register_gap) && err_streak < 2 {
                 last_register = Instant::now();
                 let (candidates, fp, nat) = {
                     let engine = self.engine.read().await;
@@ -1433,6 +1514,10 @@ impl Session {
                                 reply.dropped_candidates.join(", ")
                             );
                         }
+                        if register_fails > 0 {
+                            register_fails = 0;
+                            tracing::info!("[session] 登记已恢复");
+                        }
                         // 送出去了才清：失败时保留，下一轮继续带
                         announce_next = false;
                         let mut table = self.peers.lock().await;
@@ -1441,11 +1526,42 @@ impl Session {
                         }
                     }
                     Err(e) => {
-                        tracing::debug!("[session] 刷新注册失败: {e:#}");
-                        // 失败了别等满一个周期：一分钟后再试
-                        last_register = Instant::now()
-                            .checked_sub(register_every - Duration::from_secs(60))
-                            .unwrap_or_else(Instant::now);
+                        // 令牌被换掉 / 网络被删：再重试一万次也没用，但也不能像
+                        // 事件轮询那样直接 return——现有直连还能用，只是新节点
+                        // 连不上来了。提示一次，之后照常按退避重试（用户拿到新
+                        // 令牌后要能自动恢复）。
+                        if token_rejected(&e) {
+                            let text = format!("⚠ 登记被服务端拒绝（{e:#}）：可能网络已被删除或换了准入密码。现有直连还能用，但新节点连不上来。");
+                            if text != last_error {
+                                self.notify.say(&text);
+                                last_error = text;
+                            }
+                        }
+                        register_fails = register_fails.saturating_add(1);
+                        let gap = register_retry_gap(register_fails);
+                        let text = format!("{e:#}");
+                        tracing::debug!(
+                            "[session] 刷新注册失败（第 {} 次，{} 秒后重试）: {text}",
+                            register_fails,
+                            gap.as_secs()
+                        );
+                        // 第一次失败和「退避档位变大」时各提示一次，不每分钟刷屏。
+                        // 一直不提示的话，DO 持续抛错时用户只会看到「连不上」。
+                        let prev = if register_fails > 1 {
+                            register_retry_gap(register_fails - 1)
+                        } else {
+                            Duration::ZERO
+                        };
+                        if (register_fails == 1 || gap != prev) && !token_rejected(&e) {
+                            self.notify.say(&format!(
+                                "⚠ 刷新登记失败：{text}（{} 秒后重试）",
+                                gap.as_secs()
+                            ));
+                        }
+                        // 退避由 register_gap 决定，这里只把计时基准拨到「现在」，
+                        // 让下一轮从 0 开始等。以前是拨回 register_every-60 秒，
+                        // 等于固定 60 秒一次，退避形同虚设。
+                        last_register = Instant::now();
                     }
                 }
             }
@@ -2152,6 +2268,16 @@ mod tests {
     fn error_backoff_grows_and_caps_at_five_minutes() {
         let secs: Vec<u64> = (0..9).map(|n| error_backoff(n).as_secs()).collect();
         assert_eq!(secs, vec![0, 10, 20, 40, 80, 160, 300, 300, 300]);
+    }
+
+    /// 注册失败退避：60 起步、翻倍、600 秒封顶。
+    ///
+    /// 以前完全没有这一档——失败只把 last_register 拨回 60 秒前，等价于
+    /// 「永远 60 秒一次」。DO 抛错的那两天里，这就是持续打请求的来源之一。
+    #[test]
+    fn register_retry_gap_starts_at_a_minute_and_caps() {
+        let secs: Vec<u64> = (1..8).map(|n| register_retry_gap(n).as_secs()).collect();
+        assert_eq!(secs, vec![60, 120, 240, 480, 600, 600, 600]);
     }
 
     // ---------- renew 规划：活链路不能被打断 ----------

@@ -15,7 +15,7 @@
  *   只粘代码、不绑 DO 的话，所有业务接口都会返回 503 并提示缺 ROOM。
  */
 
-const VERSION = "2.8.9";
+const VERSION = "2.8.10";
 const TOKEN_PREFIX = "qp2p1_";
 
 const OFFLINE_MS = 150_000; // 超过这个时间没心跳视为离线
@@ -39,6 +39,13 @@ const RATE_MAX = 240; // 每 IP 每分钟请求数，防止误用把 D1 额度�
 // 清理晚几分钟不影响正确性，却能把扫描量降到五分之一。
 // （不要给这些表加 created_at / last_seen 索引：每次 INSERT 会多写一行，得不偿失。）
 const SWEEP_INTERVAL_MS = 300_000;
+// 同一节点两次 `peer_online` 广播的最小间隔（真上线与客户端显式 announce 不受限）。
+//
+// 一台端口频繁变化的设备每重连一次就注册一次、`moved` 恒为 true，于是每次注册都
+// 广播一次；客户端收到就把轮询拉到 3 秒档，全网跟着被钉死（线上实测 1184 次/小时
+// ≈ 3.04 秒一次）。节流不会漏掉新地址——对端拨号时走 `/i/connect` 撮合，
+// 服务端每次都从 nodes 表读最新的 candidates。
+const ONLINE_ANNOUNCE_MS = 60_000;
 // 发给全网所有节点的广播事件用这个 node_id（真实 node_id 是 32 位十六进制，不会冲突）
 const BROADCAST = "*";
 
@@ -2986,6 +2993,10 @@ export class NetworkRoom {
     // 所以这张表只服务诊断与限流计数，丢了不影响正确性。
     this.sockets = new Map();
     this.lastSweep = 0;
+    // 每个节点上一次广播 peer_online 的时刻（仅内存，丢了最多多广播一次）。
+    // 一台端口频繁变化的设备每重连一次就注册一次，`moved` 恒为 true，
+    // 没有这道闸就是每 3 秒广播一次，把全网钉在 3 秒轮询档。
+    this.onlineAnnounced = new Map();
     // 由 loadNet 每次请求重设：请求带来的网络上下文是否已经过期 / 属于已删除的网络
     this.stale = false;
     this.gone = false;
@@ -3346,9 +3357,12 @@ export class NetworkRoom {
   }
 
   sweepNow(now = Date.now()) {
-    this.lastSweep = now;
-    this.setMeta("last_sweep", String(now));
-
+    // 顺序很重要：**先删、最后才写 last_sweep**。
+    //
+    // 以前第一行就是 `this.lastSweep = now; setMeta("last_sweep", ...)`。只要后面
+    // 任何一条 DELETE 抛错（存储异常 / 额度），时间戳已经落盘且内存也更新了，
+    // 接下来 5 分钟都不会再试 —— events 和 nonces 继续堆积，写库越来越慢、
+    // 越容易再抛，是「异常重连 → 写失败 → 表膨胀 → 更多写失败」的一环。
     this.sql.exec("DELETE FROM events WHERE created_at < ?", now - EVENT_TTL_MS);
     this.sql.exec("DELETE FROM nonces WHERE created_at < ?", now - EVENT_TTL_MS);
 
@@ -3364,6 +3378,11 @@ export class NetworkRoom {
       this.sql.exec("DELETE FROM nodes WHERE node_id = ?", row.node_id);
       this.sql.exec("DELETE FROM reservations WHERE node_id = ? AND kind = 'auto'", row.node_id);
     }
+
+    // 全部成功之后才记「已经清理过」。中途抛错时内存与 meta 都不动，
+    // 下一个请求会重新尝试，表不会因为一次失败而冻结 5 分钟。
+    this.setMeta("last_sweep", String(now));
+    this.lastSweep = now;
   }
 
   // ---- 存储访问（SQLite 版，对应 legacy 那组 D1 函数） ----------------------
@@ -3547,6 +3566,31 @@ export class NetworkRoom {
   /** 踢人时清掉这个节点待投递的事件。 */
   dropNodeEvents(nodeId) {
     this.sql.exec("DELETE FROM events WHERE to_node = ?", nodeId);
+  }
+
+  /**
+   * 广播 `peer_online`，带节流。
+   *
+   * `force` 留给「真的从离线回来」和客户端显式 `announce`：这两类一定要让对端知道。
+   * 其余（候选变了、重复注册）按 [`ONLINE_ANNOUNCE_MS`] 节流。
+   *
+   * 为什么必须节流：一台端口频繁变化的设备每重连一次就注册一次，`moved` 恒为 true，
+   * 于是每次注册都广播一次。客户端收到 `peer_online` 会把轮询拉到 3 秒档，全网也就
+   * 被钉在 3 秒档（线上实测 1184 次/小时 ≈ 3.04 秒一次）。
+   *
+   * 被节流也不会漏掉新地址：对端要拨号时会走 `/i/connect` 撮合，服务端每次都从
+   * nodes 表读**最新** candidates 投给 `punch_request`，不依赖这条广播。
+   */
+  announceOnline(node, now, force) {
+    const key = node.node_id;
+    const gap = Number(this.env.ONLINE_ANNOUNCE_MS ?? ONLINE_ANNOUNCE_MS);
+    const last = this.onlineAnnounced.get(key) ?? 0;
+    if (!force && gap > 0 && now - last < gap) return false;
+    // 这张表只增不减会随节点数涨到上限（256），这里顺手做个简单的容量保护
+    if (this.onlineAnnounced.size > 1024) this.onlineAnnounced.clear();
+    this.onlineAnnounced.set(key, now);
+    this.emit(BROADCAST, "peer_online", publicNode(node, now));
+    return true;
   }
 
   pullEvents(nodeId, since, limit, minCreatedAt = 0) {
@@ -3857,9 +3901,10 @@ export class NetworkRoom {
     const wasOnline = existing !== null && this.livenessWith(existing, now, idx).online;
     const moved = existing !== null && existing.candidates !== record.candidates;
     // announce：客户端主动要求"这次也算上线一次"，覆盖「在线 + 候选没变」
-    // 这种服务端看不出来、但对端确实需要知道的情况（见上面 announce 的说明）
+    // 这种服务端看不出来、但对端确实需要知道的情况（见上面 announce 的说明）。
+    // 走 announceOnline：真上线 / 显式 announce 不节流，单纯「候选变了」按间隔节流。
     if ((!wasOnline || moved || announce) && safeParseArray(record.candidates).length > 0) {
-      this.emit(BROADCAST, "peer_online", publicNode(record, now));
+      this.announceOnline(record, now, !wasOnline || announce);
     }
 
     // 成员快照：这里曾经直接用 publicNode 的 last_seen 判据，强制长连接模式下
@@ -3965,7 +4010,10 @@ export class NetworkRoom {
     const cursor = rows.length > 0 ? rows[rows.length - 1].id : from;
 
     if (wasOffline && safeParseArray(node.candidates).length > 0) {
-      this.emit(BROADCAST, "peer_online", publicNode({ ...node, last_seen: now }, now));
+      // 这里也走节流：轮询节点每次唤醒都写一次 last_seen，写库一旦异常，
+      // `wasOffline` 会一直为真，于是每次拉事件都广播 + 写一行 events。
+      // 真上线在 150 秒阈值上本来就超过节流间隔，节流对正常路径没有影响。
+      this.announceOnline({ ...node, last_seen: now }, now, false);
     }
 
     return json({
@@ -4123,7 +4171,7 @@ export class NetworkRoom {
     if (since > 0) this.replay(server, nodeId, since);
 
     if (wasOffline && safeParseArray(node.candidates).length > 0) {
-      this.emit(BROADCAST, "peer_online", publicNode({ ...node, last_seen: now }, now));
+      this.announceOnline({ ...node, last_seen: now }, now, false);
     }
 
     return upgradeResponse(client);
@@ -4145,48 +4193,56 @@ export class NetworkRoom {
   }
 
   async webSocketMessage(ws, raw) {
-    // sweep 也挂在这里：B4 取消定时 register 后，纯 WS 网络没有别的 HTTP 入口，
-    // 漏掉这一处 events 与僵尸节点就永不回收。WS 消息本来就要唤醒 DO，不额外增加唤醒。
-    this.sweep();
-
-    if (typeof raw !== "string") return; // 二进制帧一律忽略
-    // 上限是**字节**数：raw.length 是 UTF-16 码元，一个汉字只算 1，会低估三倍
-    if (new TextEncoder().encode(raw).length > WS_MSG_MAX_BYTES) {
-      try {
-        ws.close(WS_CLOSE_RATE, "message too large");
-      } catch {}
-      return;
-    }
-    if (!this.allow(ws)) {
-      try {
-        ws.close(WS_CLOSE_RATE, "rate limited");
-      } catch {}
-      return;
-    }
-
-    let m;
+    // 整个回调必须兜底：它不在 `fetch` 的 try 里，任何未捕获异常都会变成
+    // `scriptThrewException`（平台层指标），而不是一个可读的 500 响应。
+    // 这里包含 `this.sweep()` 的 4 条 SQL——写库一旦失败（存储异常、额度），
+    // 以前每条 WS 消息都会抛一次，重连风暴下就是成片的 DO 异常。
     try {
-      m = JSON.parse(raw);
-    } catch {
-      return; // 非法 JSON 静默忽略：不值得为一次坏帧断连
-    }
-    if (!m || typeof m.t !== "string") return;
+      // sweep 也挂在这里：B4 取消定时 register 后，纯 WS 网络没有别的 HTTP 入口，
+      // 漏掉这一处 events 与僵尸节点就永不回收。WS 消息本来就要唤醒 DO，不额外增加唤醒。
+      this.sweep();
 
-    const a = this.attachment(ws);
-    const nodeId = a.node;
-    if (!nodeId) return;
+      if (typeof raw !== "string") return; // 二进制帧一律忽略
+      // 上限是**字节**数：raw.length 是 UTF-16 码元，一个汉字只算 1，会低估三倍
+      if (new TextEncoder().encode(raw).length > WS_MSG_MAX_BYTES) {
+        try {
+          ws.close(WS_CLOSE_RATE, "message too large");
+        } catch {}
+        return;
+      }
+      if (!this.allow(ws)) {
+        try {
+          ws.close(WS_CLOSE_RATE, "rate limited");
+        } catch {}
+        return;
+      }
 
-    if (m.t === "connect") return this.onConnectMsg(ws, nodeId, m);
-    if (m.t === "resume") return this.onResumeMsg(ws, nodeId, m);
-    if (m.t === "leave") {
-      // 主动下线：不留 last_seen 宽限，直接当离线，并立刻告诉声明的对端
-      const node = this.getNode(nodeId);
-      this.deleteNode(nodeId);
-      this.announceOffline(nodeId, node?.name, ws);
+      let m;
       try {
-        ws.close(WS_CLOSE_NORMAL, "bye");
-      } catch {}
-      return;
+        m = JSON.parse(raw);
+      } catch {
+        return; // 非法 JSON 静默忽略：不值得为一次坏帧断连
+      }
+      if (!m || typeof m.t !== "string") return;
+
+      const a = this.attachment(ws);
+      const nodeId = a.node;
+      if (!nodeId) return;
+
+      if (m.t === "connect") return this.onConnectMsg(ws, nodeId, m);
+      if (m.t === "resume") return this.onResumeMsg(ws, nodeId, m);
+      if (m.t === "leave") {
+        // 主动下线：不留 last_seen 宽限，直接当离线，并立刻告诉声明的对端
+        const node = this.getNode(nodeId);
+        this.deleteNode(nodeId);
+        this.announceOffline(nodeId, node?.name, ws);
+        try {
+          ws.close(WS_CLOSE_NORMAL, "bye");
+        } catch {}
+        return;
+      }
+    } catch (e) {
+      console.warn(`[room] WS 消息处理异常: ${e instanceof Error ? e.message : String(e)}`);
     }
   }
 
@@ -4208,31 +4264,40 @@ export class NetworkRoom {
   }
 
   async webSocketClose(ws, code, reason) {
-    this.sockets.delete(ws);
-    const a = this.attachment(ws);
-    const nodeId = a.node;
-
-    // 1005/1006 是保留码，直接用它们回关会抛异常（原型已踩过）
-    const safe = code === 1005 || code === 1006 ? WS_CLOSE_NORMAL : code;
+    // 和 webSocketMessage 一样：不在 fetch 的 try 里，必须自己兜底。
+    // 这个回调在**每一条**连接断开时都会跑；重连风暴下它是最热的路径，
+    // 以前里面的 touchNode 写库失败会直接冒成 scriptThrewException。
     try {
-      ws.close(safe, reason ?? "");
-    } catch {}
+      this.sockets.delete(ws);
+      const a = this.attachment(ws);
+      const nodeId = a.node;
 
-    if (!nodeId) return;
-    // leave 关闭时节点行已被删掉，这里拿到的就是 null，直接返回；
-    // 其余情况写一次 last_seen，给轮询侧留一个离线宽限
-    const node = this.getNode(nodeId);
-    if (!node) return;
+      // 1005/1006 是保留码，直接用它们回关会抛异常（原型已踩过）
+      const safe = code === 1005 || code === 1006 ? WS_CLOSE_NORMAL : code;
+      try {
+        ws.close(safe, reason ?? "");
+      } catch {}
 
-    // 同一节点已经有新 socket 接管（4000 抢占、或客户端刚重连）：这是"换了一条连接"，
-    // 不是"人走了"。无条件广播 peer_offline 会让对端误判它离线，而且不会补发 peer_online。
-    const stillHere = (this.state.getWebSockets?.() ?? []).some(
-      (s) => s !== ws && this.attachment(s).node === nodeId,
-    );
-    this.touchNode(nodeId, Date.now());
-    if (stillHere) return;
+      if (!nodeId) return;
+      // leave 关闭时节点行已被删掉，这里拿到的就是 null，直接返回
+      const node = this.getNode(nodeId);
+      if (!node) return;
 
-    this.announceOffline(nodeId, node.name, ws);
+      // 同一节点已经有新 socket 接管（4000 抢占、或客户端刚重连）：这是"换了一条连接"，
+      // 不是"人走了"。无条件广播 peer_offline 会让对端误判它离线，而且不会补发 peer_online。
+      const stillHere = (this.state.getWebSockets?.() ?? []).some(
+        (s) => s !== ws && this.attachment(s).node === nodeId,
+      );
+      // 新 socket 已接管时不要写 last_seen：liveness 走 WS 分支看的是自动应答时间戳，
+      // 这里写一次纯属多一次 SQLite UPDATE（重连风暴下每条连接都要写一次）。
+      if (stillHere) return;
+
+      // 其余情况写一次 last_seen，给轮询侧留一个离线宽限
+      this.touchNode(nodeId, Date.now());
+      this.announceOffline(nodeId, node.name, ws);
+    } catch (e) {
+      console.warn(`[room] WS 关闭处理异常: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }
 
   /**
