@@ -1023,7 +1023,9 @@ async function runSuite(label, env, expectedStorage, clientIp, opts = {}) {
     JSON.stringify(connected.body.target_candidates) === JSON.stringify(candidates),
     connected.body.target_candidates,
   );
-  check("拿到对端 TLS 指纹", connected.body.target_tls_fp === "ab".repeat(32), connected.body.target_tls_fp);
+  // v2 协议：在线状态当场返回，不再有 tls_fp 钉扎（数据面改成 Noise 静态公钥绑定）
+  check("connect 当场返回对端在线", connected.body.online === true, connected.body.online);
+  check("connect 不再返回 tls_fp", connected.body.target_tls_fp === undefined, connected.body.target_tls_fp);
 
   const replayConnect = await call("POST", "/v1/connect", { token, body: connectBody });
   check(

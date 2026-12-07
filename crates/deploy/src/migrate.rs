@@ -40,6 +40,12 @@ pub const CHAIN: &[Step] = &[
         tag: "v4",
         new_sqlite_classes: &[],
     },
+    // v5：M2 信令面重构——候选存进 WS attachment（稳态不写库）、新增 update 消息、
+    // connect 当场返回在线状态并去掉 tls_fp。DO 内逻辑，必须推进标签。
+    Step {
+        tag: "v5",
+        new_sqlite_classes: &[],
+    },
 ];
 
 /// 链条上最新的标签。
