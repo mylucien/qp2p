@@ -221,6 +221,40 @@ fn checksum(data: &[u8]) -> u16 {
     !(sum as u16)
 }
 
+/// 组装一个 ICMP「目的不可达 / 主机不可达」包，回给发不出去的那个应用。
+///
+/// 懒打洞下"对端连不上"是常态（空闲时根本没有连接）。不回 ICMP 的话，
+/// 应用只能干等到 TCP 重传超时（几十秒）；回了它几百毫秒内就向上层报错，
+/// 浏览器立刻切下一个候选地址。
+///
+/// `inner` 是原始包，按 RFC 792 只取 IP 头 + 8 字节载荷。
+pub fn build_unreachable(src: Ipv4Addr, dst: Ipv4Addr, inner: &[u8]) -> Vec<u8> {
+    /// ICMP 目的不可达；code 1 = 主机不可达。
+    const ICMP_DEST_UNREACH: u8 = 3;
+    const ICMP_HOST_UNREACH: u8 = 1;
+
+    let quote = inner.len().min(IPV4_HEADER_LEN + 8);
+    let mut pkt = vec![0u8; IPV4_HEADER_LEN + 8 + quote];
+    pkt[0] = 0x45;
+    let total = pkt.len() as u16;
+    pkt[2..4].copy_from_slice(&total.to_be_bytes());
+    pkt[8] = 64; // ttl
+    pkt[9] = PROTO_ICMP;
+    pkt[12..16].copy_from_slice(&src.octets());
+    pkt[16..20].copy_from_slice(&dst.octets());
+
+    let icmp = IPV4_HEADER_LEN;
+    pkt[icmp] = ICMP_DEST_UNREACH;
+    pkt[icmp + 1] = ICMP_HOST_UNREACH;
+    pkt[icmp + 8..].copy_from_slice(&inner[..quote]);
+
+    let ip_sum = checksum(&pkt[..IPV4_HEADER_LEN]);
+    pkt[10..12].copy_from_slice(&ip_sum.to_be_bytes());
+    let icmp_sum = checksum(&pkt[icmp..]);
+    pkt[icmp + 2..icmp + 4].copy_from_slice(&icmp_sum.to_be_bytes());
+    pkt
+}
+
 /// 组装一个 ICMP echo request，给 `qp2p tun --ping` 这类自检用。
 pub fn build_echo_request(src: Ipv4Addr, dst: Ipv4Addr, id: u16, seq: u16) -> Vec<u8> {
     let payload = b"qp2p-ping";
@@ -409,5 +443,40 @@ mod tests {
         // MTU 比 IP 头还短：以前这里会下溢，debug 构建直接 panic
         assert!(fragment(&pkt, 10).is_none());
         assert!(fragment(&pkt, 0).is_none());
+    }
+    #[test]
+    fn unreachable_quotes_ip_header_and_first_bytes() {
+        let inner = tcp_packet([10, 64, 1, 2], [10, 64, 3, 4], 51000, 80);
+        let icmp = build_unreachable(
+            Ipv4Addr::new(10, 64, 3, 4),
+            Ipv4Addr::new(10, 64, 1, 2),
+            &inner,
+        );
+        // IP 头 20 + ICMP 头 8 + 引用 28
+        assert_eq!(icmp.len(), IPV4_HEADER_LEN + 8 + IPV4_HEADER_LEN + 8);
+        assert_eq!(icmp[9], PROTO_ICMP);
+        assert_eq!(icmp[IPV4_HEADER_LEN], 3, "type = dest unreachable");
+        assert_eq!(icmp[IPV4_HEADER_LEN + 1], 1, "code = host unreachable");
+        // 引用部分从原始 IP 头开始
+        assert_eq!(
+            &icmp[IPV4_HEADER_LEN + 8..IPV4_HEADER_LEN + 8 + 20],
+            &inner[..20]
+        );
+        // ICMP 校验和自洽：把字段清零后重算，应与写进去的一致
+        let mut probe = icmp[IPV4_HEADER_LEN..].to_vec();
+        let got = u16::from_be_bytes([probe[2], probe[3]]);
+        probe[2..4].fill(0);
+        assert_eq!(got, checksum(&probe));
+    }
+
+    #[test]
+    fn unreachable_truncates_short_inner_packet() {
+        let inner = vec![0x45u8; 10];
+        let icmp = build_unreachable(
+            Ipv4Addr::new(10, 0, 0, 2),
+            Ipv4Addr::new(10, 0, 0, 1),
+            &inner,
+        );
+        assert_eq!(icmp.len(), IPV4_HEADER_LEN + 8 + 10);
     }
 }

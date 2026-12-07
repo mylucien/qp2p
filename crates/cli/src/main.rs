@@ -1496,7 +1496,7 @@ async fn cmd_wire(args: &[String]) -> Result<()> {
         .parse()
         .with_context(|| format!("--addr 不是合法 IPv4：{addr_text}"))?;
 
-    let mut routes = pump::PumpRoutes::new();
+    let mut table = pump::PumpRoutes::new();
     for raw in flags.many("peer") {
         // 格式：<对端虚拟地址>=<X25519 公钥 hex>@<host:port>[,<host:port>...]
         let (ip_part, rest) = raw.split_once('=').with_context(|| {
@@ -1532,9 +1532,9 @@ async fn cmd_wire(args: &[String]) -> Result<()> {
                 .collect::<Vec<_>>()
                 .join(", ")
         );
-        routes.add(peer_ip, remote, endpoints);
+        table.add(peer_ip, remote, endpoints);
     }
-    if routes.virt_to_remote.is_empty() {
+    if table.virt_to_remote.is_empty() {
         bail!("至少要给一个 --peer，否则没有可发的对端");
     }
 
@@ -1579,6 +1579,7 @@ async fn cmd_wire(args: &[String]) -> Result<()> {
     println!("虚拟网卡   : {dev} {address}/16 mtu={mtu}");
     println!("已就绪：现在可以 ping 对端的虚拟地址了（Ctrl+C 退出）");
 
+    let routes: pump::SharedRoutes = std::sync::Arc::new(std::sync::RwLock::new(table));
     pump::run(peer, link, routes, idle).await
 }
 

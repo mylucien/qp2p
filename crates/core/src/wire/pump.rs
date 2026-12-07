@@ -5,7 +5,7 @@
 //! 懒打洞（M3）之后，这里的「来包触发」就是正式路径，不再是权宜。
 
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -17,6 +17,12 @@ use super::MAX_PACKET;
 
 /// 同一个对端的两次握手尝试之间至少隔这么久，避免每个包都发一轮 init。
 const CONNECT_GAP: Duration = Duration::from_secs(1);
+
+/// 运行时可更新的映射表。
+///
+/// 信令每次推来对端列表（`peer_online` / `punch_info` / 重注册）都要能就地换掉
+/// 这份映射，所以不能像 M1 那样按值传进 `run`：那样子进程里改不到。
+pub type SharedRoutes = Arc<RwLock<PumpRoutes>>;
 
 /// 虚拟地址 → 对端公钥 → 候选地址。
 pub struct PumpRoutes {
@@ -43,6 +49,18 @@ impl PumpRoutes {
 
     pub fn endpoints_for(&self, remote: &[u8; 32]) -> Option<&Vec<SocketAddr>> {
         self.endpoints.get(remote)
+    }
+
+    /// 换掉某个对端的候选地址（`punch_info` 之后映射变了）。
+    pub fn set_endpoints(&mut self, remote: [u8; 32], endpoints: Vec<SocketAddr>) {
+        self.endpoints.insert(remote, endpoints);
+    }
+
+    /// 忘掉一个对端（它退出了这个网络）。
+    pub fn remove(&mut self, virtual_ip: Ipv4Addr) {
+        if let Some(remote) = self.virt_to_remote.remove(&virtual_ip) {
+            self.endpoints.remove(&remote);
+        }
     }
 }
 
@@ -72,11 +90,76 @@ pub fn ipv4_dst(packet: &[u8]) -> Option<Ipv4Addr> {
     ))
 }
 
+/// 给发不出去的内层包回一个 ICMP「主机不可达」。
+///
+/// 懒打洞下"这个对端此刻没连着"是最常见的状态，静默丢弃会让应用等到 TCP
+/// 重传超时。回一句不可达，应用几百毫秒内就知道，能立刻切下一个地址。
+fn unreachable_reply(packet: &[u8], dst: Ipv4Addr) -> Option<Bytes> {
+    let src = crate::route::ip::parse(packet)?.src;
+    // 源地址写成"被丢弃的那个目标"，这样应用看到的是它要连的地址不可达
+    Some(Bytes::from(crate::route::ip::build_unreachable(
+        dst, src, packet,
+    )))
+}
+
+/// 一个待发内层包的去向。
+enum Routed {
+    /// 已加密发出（或有会话时进了发送队列）
+    Sent,
+    /// 目标虚拟地址不在这个网络的映射里
+    NoRoute(Ipv4Addr),
+    /// 对端在映射里，但还没有候选地址（握手无从发起）
+    NoEndpoints(Ipv4Addr),
+    /// 没有会话：带着候选地址去握手，包先留在持有队列里
+    Handshake([u8; 32], Vec<SocketAddr>),
+}
+
+/// 把一个内层包路由出去。
+async fn route_packet(
+    peer: &Arc<WirePeer>,
+    routes: &SharedRoutes,
+    packet: &[u8],
+) -> Result<Routed> {
+    let Some(dst) = ipv4_dst(packet) else {
+        // 不是可路由的 v4 包（v6 / 截断 / 坏 IHL）：静默丢弃，
+        // 这些不是"对端不可达"，回 ICMP 反而误导应用
+        return Ok(Routed::Sent);
+    };
+    // 只在锁里取需要的两样，别把 await 带进临界区
+    let (remote, endpoints) = {
+        let table = match routes.read() {
+            Ok(t) => t,
+            Err(e) => e.into_inner(),
+        };
+        match table.remote_for(dst) {
+            Some(remote) => (
+                Some(remote),
+                table.endpoints_for(&remote).cloned().unwrap_or_default(),
+            ),
+            None => (None, Vec::new()),
+        }
+    };
+
+    let Some(remote) = remote else {
+        tracing::debug!("[wire] 目标 {dst} 不在映射里");
+        return Ok(Routed::NoRoute(dst));
+    };
+    if peer.send_or_hold(&remote, packet).await? {
+        return Ok(Routed::Sent);
+    }
+    // 没有会话：包已经进了持有队列（几十个包 / 64 KB），握手成功就冲刷
+    if endpoints.is_empty() {
+        tracing::debug!("[wire] 对端 {} 还没有候选地址", hex::encode(&remote[..8]));
+        return Ok(Routed::NoEndpoints(dst));
+    }
+    Ok(Routed::Handshake(remote, endpoints))
+}
+
 /// 跑起来，直到 TUN 关闭或对端收包循环出错。
 pub async fn run(
     peer: Arc<WirePeer>,
     mut link: crate::route::TunLink,
-    routes: PumpRoutes,
+    routes: SharedRoutes,
     idle: Duration,
 ) -> Result<()> {
     let to_tun = link.to_tun.clone();
@@ -114,27 +197,48 @@ pub async fn run(
         }
     });
 
-    // 发：TUN → 查表 → 加密发出去；没会话就先发握手并缓存
+    // 发：TUN → 查表 → 加密发出去；没会话就先发握手并缓存。
+    //
+    // select 的两个分支都不 await 别的东西：TUN 包的后续动作（回 ICMP、
+    // 发握手）放到 select 之后做，免得在持有 `link.from_tun` 的借用时又去借
+    // 整个 `link`。
+    enum Step {
+        Idle,
+        Unreachable(Bytes),
+        Connect([u8; 32], Vec<SocketAddr>),
+    }
+
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     loop {
-        tokio::select! {
+        let step = tokio::select! {
             packet = link.from_tun.recv() => {
                 let Some(packet) = packet else { break };
-                let Some(dst) = ipv4_dst(&packet) else { continue };
-                let Some(remote) = routes.remote_for(dst) else {
-                    tracing::debug!("[wire] 目标 {dst} 不在映射里，丢弃");
-                    continue;
-                };
-                if !peer.send_or_hold(&remote, &packet).await? {
-                    if let Some(endpoints) = routes.endpoints_for(&remote) {
-                        peer.ensure_connected(remote, endpoints, CONNECT_GAP).await?;
-                    } else {
-                        tracing::debug!("[wire] 对端 {} 没有候选地址，无法握手", hex::encode(&remote[..8]));
+                match route_packet(&peer, &routes, &packet).await? {
+                    Routed::Sent => Step::Idle,
+                    Routed::NoRoute(dst) | Routed::NoEndpoints(dst) => {
+                        match unreachable_reply(&packet, dst) {
+                            Some(reply) => Step::Unreachable(reply),
+                            None => Step::Idle,
+                        }
                     }
+                    Routed::Handshake(remote, endpoints) => Step::Connect(remote, endpoints),
                 }
             }
             _ = ticker.tick() => {
                 peer.tick(idle).await?;
+                Step::Idle
+            }
+        };
+        match step {
+            Step::Idle => {}
+            Step::Unreachable(reply) => {
+                if link.to_tun.send(reply).await.is_err() {
+                    break;
+                }
+            }
+            Step::Connect(remote, endpoints) => {
+                peer.ensure_connected(remote, &endpoints, CONNECT_GAP)
+                    .await?;
             }
         }
     }
