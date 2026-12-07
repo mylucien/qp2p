@@ -35,6 +35,11 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 bytes = "1"
 # 数据面每包查表用的哈希器：键只有 4 字节虚拟地址，FxHash 比 SipHash 快一倍
 rustc-hash = "2"
+# 数据面 v2：Noise IKpsk2（snow 的默认 resolver 是纯 Rust，Android 也能编）
+snow = "0.10"
+hkdf = "0.12"
+blake2 = "0.10"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
 libc = "0.2"
 libloading = "0.8"
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading"] }

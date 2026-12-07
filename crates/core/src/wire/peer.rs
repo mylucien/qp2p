@@ -1,0 +1,429 @@
+//! M1 的端点：一个 UDP socket + 会话表 + 握手状态机。
+//!
+//! 这个模块只负责「把内层包加密发出去 / 收回来解密」，不关心信令、不关心 TUN。
+//! 调用方自己驱动收包循环，把解密后的包写进 TUN（或反过来）。
+//!
+//! M1 用 `tokio::net::UdpSocket`；M1.5 换成 `quinn-udp` 的批量收发（GSO/GRO/`recvmmsg`）
+//! 时只改 [`WirePeer::recv`] / [`WirePeer::send_to`] 两处，会话与握手逻辑不动。
+
+use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use tokio::net::UdpSocket;
+use tokio::sync::Mutex;
+
+use super::handshake::{self, Handshake, MAC1_LEN};
+use super::header::{self, DataHeader, DATA_HEADER_LEN, TYPE_LEN};
+use super::keys::StaticKeys;
+use super::session::Session;
+use super::session::SessionTable;
+
+/// 索引字段长度（u32 LE）。
+const INDEX_LEN: usize = 4;
+/// init 头：type + sender。
+const INIT_HEADER: usize = TYPE_LEN + INDEX_LEN;
+/// resp 头：type + sender + receiver。
+const RESP_HEADER: usize = TYPE_LEN + 2 * INDEX_LEN;
+
+/// 等握手时最多缓存多少内层包 / 多少字节。超过就丢最旧的：TCP 会自己重传。
+pub const HOLD_PACKETS: usize = 40;
+pub const HOLD_BYTES: usize = 64 * 1024;
+
+/// 同一对端在这个窗口内重复发 init，视为重传，不再换密钥。
+const DUPLICATE_INIT_WINDOW: Duration = Duration::from_secs(10);
+
+/// 握手多久没结果就放弃（M1 固定值；M3 起由「来包预算」驱动）。
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+
+pub struct WireConfig {
+    pub keys: StaticKeys,
+    pub network_id: String,
+    /// 用户口令派生出的 psk。`None` 时按对端公钥派生一个公开 psk（见 `default_psk`）。
+    pub psk: Option<[u8; 32]>,
+}
+
+/// 收到一个包之后给调用方的结论。
+pub enum Incoming {
+    /// 一个解密后的内层包，长度在 `out[..len]`。
+    Data {
+        remote: [u8; 32],
+        endpoint: SocketAddr,
+        len: usize,
+    },
+    /// 握手完成（对端可能刚建立 / 刚漫游）。
+    Handshake {
+        remote: [u8; 32],
+        endpoint: SocketAddr,
+    },
+    /// 不需要处理的包（原因仅用于日志，不回包）。
+    Ignored(&'static str),
+}
+
+struct Pending {
+    remote: [u8; 32],
+    handshake: Handshake,
+    local_index: u32,
+    started: Instant,
+}
+
+/// 正在握手时缓存的内层包。
+#[derive(Default)]
+struct Hold {
+    packets: VecDeque<Vec<u8>>,
+    bytes: usize,
+}
+
+pub struct WirePeer {
+    sock: Arc<UdpSocket>,
+    keys: StaticKeys,
+    network_id: String,
+    mask: [u8; TYPE_LEN],
+    prologue: Vec<u8>,
+    user_psk: Option<[u8; 32]>,
+    table: Mutex<SessionTable>,
+    pending: Mutex<HashMap<u32, Pending>>,
+    hold: Mutex<HashMap<[u8; 32], Hold>>,
+    /// 最近一次成功完成握手的对端（用于「重复 init 去重」）。
+    recent: Mutex<HashMap<[u8; 32], Instant>>,
+    sent_packets: AtomicU64,
+    pub local_addr: SocketAddr,
+}
+
+impl WirePeer {
+    pub async fn bind(cfg: WireConfig, bind: SocketAddr) -> Result<Arc<Self>> {
+        let sock = UdpSocket::bind(bind)
+            .await
+            .with_context(|| format!("绑定 UDP {bind} 失败"))?;
+        let local_addr = sock.local_addr().context("读取本地 UDP 地址失败")?;
+        Ok(Arc::new(Self {
+            sock: Arc::new(sock),
+            mask: header::type_mask(&cfg.network_id),
+            prologue: handshake::prologue(&cfg.network_id),
+            network_id: cfg.network_id,
+            keys: cfg.keys,
+            user_psk: cfg.psk,
+            table: Mutex::new(SessionTable::default()),
+            pending: Mutex::new(HashMap::new()),
+            hold: Mutex::new(HashMap::new()),
+            recent: Mutex::new(HashMap::new()),
+            sent_packets: AtomicU64::new(0),
+            local_addr,
+        }))
+    }
+
+    pub fn public_key(&self) -> [u8; 32] {
+        *self.keys.public()
+    }
+
+    /// 作为 responder 该用的 psk：用户口令优先，否则按「我方是 responder」派生。
+    fn psk_for_responder(&self) -> [u8; 32] {
+        self.user_psk
+            .unwrap_or_else(|| handshake::default_psk(&self.network_id, self.keys.public()))
+    }
+
+    /// 主动连接时的 psk：对端是 responder，所以按对端公钥派生。
+    fn psk_for_remote(&self, remote: &[u8; 32]) -> [u8; 32] {
+        self.user_psk
+            .unwrap_or_else(|| handshake::default_psk(&self.network_id, remote))
+    }
+
+    /// 向所有候选发 init。同一份 init 发给每个候选（候选之间是竞速关系）。
+    pub async fn connect(&self, remote: [u8; 32], endpoints: &[SocketAddr]) -> Result<()> {
+        if endpoints.is_empty() {
+            anyhow::bail!("没有候选地址");
+        }
+        let local_index = self.table.lock().await.fresh_index();
+        let psk = self.psk_for_remote(&remote);
+        let mut hs = Handshake::initiator(&self.keys, &remote, &psk, &self.prologue)?;
+
+        let mut noise = vec![0u8; super::MAX_PACKET];
+        let n = hs.write_message(&[], &mut noise)?;
+
+        let mut pkt = vec![0u8; INIT_HEADER + n + MAC1_LEN];
+        header::put_type(&mut pkt, header::TYPE_INIT, self.mask);
+        pkt[TYPE_LEN..TYPE_LEN + INDEX_LEN].copy_from_slice(&local_index.to_le_bytes());
+        pkt[INIT_HEADER..INIT_HEADER + n].copy_from_slice(&noise[..n]);
+        let tag = handshake::mac1_tag(&handshake::mac1_key(&remote), &pkt[..INIT_HEADER + n]);
+        pkt[INIT_HEADER + n..].copy_from_slice(&tag);
+
+        self.pending.lock().await.insert(
+            local_index,
+            Pending {
+                remote,
+                handshake: hs,
+                local_index,
+                started: Instant::now(),
+            },
+        );
+        for ep in endpoints {
+            self.send_to(&pkt, *ep).await?;
+        }
+        Ok(())
+    }
+
+    /// 发一个内层包。没有会话就返回 `false`。
+    pub async fn send(&self, remote: &[u8; 32], payload: &[u8]) -> Result<bool> {
+        let mut pkt = vec![0u8; DATA_HEADER_LEN + payload.len() + super::TAG_LEN];
+        let (len, endpoint) = {
+            let mut table = self.table.lock().await;
+            let Some(session) = table.by_remote(remote) else {
+                return Ok(false);
+            };
+            if session.expired_for_send() {
+                return Ok(false);
+            }
+            DataHeader {
+                receiver: session.remote_index,
+                counter: session.next_counter(),
+            }
+            .write(&mut pkt, self.mask);
+            let n = session.seal(payload, &mut pkt[DATA_HEADER_LEN..])?;
+            (DATA_HEADER_LEN + n, session.endpoint)
+        };
+        self.send_to(&pkt[..len], endpoint).await?;
+        Ok(true)
+    }
+
+    /// 发一个内层包；没有会话就先缓存下来，返回 `Ok(false)`。
+    pub async fn send_or_hold(&self, remote: &[u8; 32], payload: &[u8]) -> Result<bool> {
+        if self.send(remote, payload).await? {
+            return Ok(true);
+        }
+        let mut hold = self.hold.lock().await;
+        let slot = hold.entry(*remote).or_default();
+        while slot.packets.len() >= HOLD_PACKETS
+            || (slot.bytes + payload.len() > HOLD_BYTES && !slot.packets.is_empty())
+        {
+            if let Some(old) = slot.packets.pop_front() {
+                slot.bytes -= old.len();
+            }
+        }
+        slot.bytes += payload.len();
+        slot.packets.push_back(payload.to_vec());
+        Ok(false)
+    }
+
+    /// 收一个包并处理。`pkt` 是原始报文缓冲，`out` 是解密后的内层包。
+    pub async fn recv(&self, pkt: &mut [u8], out: &mut [u8]) -> Result<Incoming> {
+        let (n, src) = self.sock.recv_from(pkt).await.context("UDP 收包失败")?;
+        let buf = pkt[..n].to_vec();
+        let Some(kind) = header::get_type(&buf, self.mask) else {
+            return Ok(Incoming::Ignored("类型不对（不是本网络，或只是噪声）"));
+        };
+        match kind {
+            header::TYPE_DATA => self.on_data(&buf, src, out).await,
+            header::TYPE_INIT => self.on_init(&buf, src).await,
+            header::TYPE_RESP => self.on_resp(&buf, src).await,
+            _ => Ok(Incoming::Ignored("未知类型")),
+        }
+    }
+
+    async fn on_data(&self, buf: &[u8], src: SocketAddr, out: &mut [u8]) -> Result<Incoming> {
+        let Some(h) = DataHeader::read(buf) else {
+            return Ok(Incoming::Ignored("数据头太短"));
+        };
+        if buf.len() < DATA_HEADER_LEN + super::TAG_LEN {
+            return Ok(Incoming::Ignored("数据包太短"));
+        }
+        let mut table = self.table.lock().await;
+        let Some(session) = table.by_index(h.receiver) else {
+            return Ok(Incoming::Ignored("没有对应会话（握手包可能丢了）"));
+        };
+        let len = match session.open(h.counter, &buf[DATA_HEADER_LEN..], out) {
+            Ok(len) => len,
+            Err(e) => {
+                tracing::debug!("[wire] 解密失败：{e:#}");
+                return Ok(Incoming::Ignored("解密失败"));
+            }
+        };
+        let remote = session.remote_public;
+        // 成功解密 = 身份已被 AEAD 确认，源地址变了就是漫游
+        if session.roam_to(src) {
+            tracing::info!("[wire] 对端漫游 → {src}");
+        }
+        Ok(Incoming::Data {
+            remote,
+            endpoint: src,
+            len,
+        })
+    }
+
+    async fn on_init(&self, buf: &[u8], src: SocketAddr) -> Result<Incoming> {
+        let min = INIT_HEADER + MAC1_LEN + 32;
+        if buf.len() < min {
+            return Ok(Incoming::Ignored("init 太短"));
+        }
+        // mac1 用「我方公钥」派生：不知道我们公钥的人算不出来，于是这里就能丢掉。
+        let mac1_at = buf.len() - MAC1_LEN;
+        let key = handshake::mac1_key(self.keys.public());
+        let expect = handshake::mac1_tag(&key, &buf[..mac1_at]);
+        if !handshake::mac1_eq(&expect, &buf[mac1_at..]) {
+            // 零回应：不回包，不给反射放大器任何机会
+            return Ok(Incoming::Ignored("mac1 不合法"));
+        }
+
+        let sender = u32::from_le_bytes(
+            buf[TYPE_LEN..TYPE_LEN + INDEX_LEN]
+                .try_into()
+                .expect("长度已校验"),
+        );
+        let psk = self.psk_for_responder();
+        let mut hs = Handshake::responder(&self.keys, &psk, &self.prologue)?;
+        let mut payload = vec![0u8; buf.len()];
+        if let Err(e) = hs.read_message(&buf[INIT_HEADER..mac1_at], &mut payload) {
+            tracing::debug!("[wire] init 解密失败：{e:#}");
+            return Ok(Incoming::Ignored("init 解密失败（口令不符？）"));
+        }
+        let Some(remote) = hs.remote_static() else {
+            return Ok(Incoming::Ignored("init 没有带静态公钥"));
+        };
+
+        // 幂等：刚跟这个对端建成过会话，就当成重传，不再换密钥
+        {
+            let recent = self.recent.lock().await;
+            if recent
+                .get(&remote)
+                .is_some_and(|at| at.elapsed() < DUPLICATE_INIT_WINDOW)
+            {
+                return Ok(Incoming::Ignored("重复 init（已有会话）"));
+            }
+        }
+
+        // 用同一个 responder 状态写 resp（新建一个还没吃 init，写不出合法消息）
+        let mut noise = vec![0u8; super::MAX_PACKET];
+        let n = hs.write_message(&[], &mut noise)?;
+        let transport = hs.into_transport()?;
+
+        let local_index = self.table.lock().await.fresh_index();
+        let mut pkt = vec![0u8; RESP_HEADER + n + MAC1_LEN];
+        header::put_type(&mut pkt, header::TYPE_RESP, self.mask);
+        pkt[TYPE_LEN..TYPE_LEN + INDEX_LEN].copy_from_slice(&local_index.to_le_bytes());
+        pkt[TYPE_LEN + INDEX_LEN..RESP_HEADER].copy_from_slice(&sender.to_le_bytes());
+        pkt[RESP_HEADER..RESP_HEADER + n].copy_from_slice(&noise[..n]);
+        let tag = handshake::mac1_tag(&handshake::mac1_key(&remote), &pkt[..RESP_HEADER + n]);
+        pkt[RESP_HEADER + n..].copy_from_slice(&tag);
+
+        self.table
+            .lock()
+            .await
+            .insert(Session::new(local_index, sender, remote, src, transport));
+        self.recent.lock().await.insert(remote, Instant::now());
+        self.send_to(&pkt, src).await?;
+        self.flush_hold(&remote).await?;
+
+        Ok(Incoming::Handshake {
+            remote,
+            endpoint: src,
+        })
+    }
+
+    async fn on_resp(&self, buf: &[u8], src: SocketAddr) -> Result<Incoming> {
+        let min = RESP_HEADER + MAC1_LEN + 16;
+        if buf.len() < min {
+            return Ok(Incoming::Ignored("resp 太短"));
+        }
+        let sender = u32::from_le_bytes(
+            buf[TYPE_LEN..TYPE_LEN + INDEX_LEN]
+                .try_into()
+                .expect("长度已校验"),
+        );
+        let receiver = u32::from_le_bytes(
+            buf[TYPE_LEN + INDEX_LEN..RESP_HEADER]
+                .try_into()
+                .expect("长度已校验"),
+        );
+
+        let mut pending = self.pending.lock().await;
+        let Some(entry) = pending.remove(&receiver) else {
+            return Ok(Incoming::Ignored("没有对应的 pending 握手"));
+        };
+        if entry.started.elapsed() > HANDSHAKE_TIMEOUT {
+            return Ok(Incoming::Ignored("握手已超时"));
+        }
+        let mac1_at = buf.len() - MAC1_LEN;
+        let expect = handshake::mac1_tag(&handshake::mac1_key(&entry.remote), &buf[..mac1_at]);
+        if !handshake::mac1_eq(&expect, &buf[mac1_at..]) {
+            return Ok(Incoming::Ignored("resp 的 mac1 不合法"));
+        }
+
+        let mut hs = entry.handshake;
+        let mut payload = vec![0u8; buf.len()];
+        if let Err(e) = hs.read_message(&buf[RESP_HEADER..mac1_at], &mut payload) {
+            drop(pending);
+            tracing::debug!("[wire] resp 解密失败：{e:#}");
+            return Ok(Incoming::Ignored("resp 解密失败"));
+        }
+        let transport = hs.into_transport()?;
+        let remote = entry.remote;
+        let local_index = entry.local_index;
+        drop(pending);
+
+        self.table
+            .lock()
+            .await
+            .insert(Session::new(local_index, sender, remote, src, transport));
+        self.recent.lock().await.insert(remote, Instant::now());
+        self.flush_hold(&remote).await?;
+
+        Ok(Incoming::Handshake {
+            remote,
+            endpoint: src,
+        })
+    }
+
+    /// 把某个对端缓存的内层包按序发出去。
+    async fn flush_hold(&self, remote: &[u8; 32]) -> Result<()> {
+        let packets = {
+            let mut hold = self.hold.lock().await;
+            hold.remove(remote).map(|h| h.packets)
+        };
+        if let Some(packets) = packets {
+            for p in packets {
+                if !self.send(remote, &p).await? {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 清掉超时的握手与空闲会话。调用方按需调用。
+    pub async fn tick(&self, idle: Duration) -> Result<()> {
+        self.pending
+            .lock()
+            .await
+            .retain(|_, p| p.started.elapsed() <= HANDSHAKE_TIMEOUT);
+
+        let dropped = self.table.lock().await.drop_idle(idle);
+        self.recent
+            .lock()
+            .await
+            .retain(|_, at| at.elapsed() < DUPLICATE_INIT_WINDOW * 6);
+
+        if dropped > 0 {
+            tracing::debug!("[wire] 丢弃 {dropped} 条空闲会话");
+        }
+        Ok(())
+    }
+
+    pub async fn session_count(&self) -> usize {
+        self.table.lock().await.len()
+    }
+
+    pub fn packets_sent(&self) -> u64 {
+        self.sent_packets.load(Ordering::Relaxed)
+    }
+
+    async fn send_to(&self, buf: &[u8], dst: SocketAddr) -> Result<()> {
+        self.sock
+            .send_to(buf, dst)
+            .await
+            .with_context(|| format!("UDP 发送到 {dst} 失败"))?;
+        self.sent_packets.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
