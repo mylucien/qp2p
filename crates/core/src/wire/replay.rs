@@ -124,12 +124,15 @@ mod tests {
     #[test]
     fn out_of_order_within_window_is_accepted_once() {
         let mut w = ReplayWindow::new();
-        assert!(w.check_and_update(1000));
+        // 起点必须比 WINDOW_BITS 大，否则 base - (WINDOW_BITS - 1) 会下溢
+        let base = WINDOW_BITS + 100;
+        assert!(w.check_and_update(base));
         // 窗口内的旧包可以收（乱序），但只收一次
-        assert!(w.check_and_update(999));
-        assert!(!w.check_and_update(999));
-        assert!(w.check_and_update(1000 - (WINDOW_BITS - 1)));
-        assert!(!w.check_and_update(1000 - (WINDOW_BITS - 1)));
+        assert!(w.check_and_update(base - 1));
+        assert!(!w.check_and_update(base - 1));
+        let oldest_still_in_window = base - (WINDOW_BITS - 1);
+        assert!(w.check_and_update(oldest_still_in_window));
+        assert!(!w.check_and_update(oldest_still_in_window));
     }
 
     #[test]
