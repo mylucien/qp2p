@@ -257,26 +257,33 @@ async fn silent_peer_is_dropped_then_rehandshakes() {
     .unwrap();
     let b_pub = b.public_key();
 
-    // 先把握手做成
+    let a_pub = a.public_key();
+
+    // 先把握手做成：两端都要有人驱动 recv，resp 才会被 A 收下并装进会话表
     a.connect(b_pub, &[b.local_addr]).await.unwrap();
-    let mut pkt = vec![0u8; 2048];
-    let mut out = vec![0u8; 2048];
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut pkt_a = vec![0u8; 2048];
+    let mut out_a = vec![0u8; 2048];
+    let mut pkt_b = vec![0u8; 2048];
+    let mut out_b = vec![0u8; 2048];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "握手没在 2 秒内完成"
-        );
-        if let Ok(Incoming::Handshake { .. }) = b.recv(&mut pkt, &mut out).await {
+        if a.has_session(&b_pub).await && b.has_session(&a_pub).await {
             break;
         }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "握手没在 3 秒内完成"
+        );
+        tokio::select! {
+            _ = a.recv(&mut pkt_a, &mut out_a) => {}
+            _ = b.recv(&mut pkt_b, &mut out_b) => {}
+        }
     }
-    assert!(b.has_session(&a.public_key()).await);
 
     // A 发数据，B 收下但**不回**（模拟黑洞的接收侧没了）
     assert!(a.send(&b_pub, b"hello").await.unwrap());
-    match b.recv(&mut pkt, &mut out).await {
-        Ok(Incoming::Data { len, .. }) => assert_eq!(&out[..len], b"hello"),
+    match b.recv(&mut pkt_b, &mut out_b).await {
+        Ok(Incoming::Data { len, .. }) => assert_eq!(&out_b[..len], b"hello"),
         Ok(other) => panic!("B 收到的是 {}，不是数据", describe(&other)),
         Err(e) => panic!("B 收包失败：{e:#}"),
     }
