@@ -29,7 +29,11 @@ pub mod upnp;
 pub mod wire;
 
 /// 信令与探针的协议版本，握手时交换。
-pub const PROTOCOL_VERSION: u16 = 1;
+///
+/// 2 起数据面换成 UDP + Noise（`wire`），与 1 的 QUIC 数据面**不能互通**：
+/// 两端都必须是 2（或都用 `--dataplane v1`）。升版本号就是为了让混跑的
+/// 组合在第一句话就暴露，而不是连上之后才表现成「隧道不通」。
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// 默认 UDP 端口（QUIC 与 STUN 共用一个 socket）。
 pub const DEFAULT_PORT: u16 = 51820;

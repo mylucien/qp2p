@@ -948,7 +948,7 @@ dependencies = [
 
 [[package]]
 name = "qp2p-android"
-version = "0.1.19"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "jni",
@@ -962,7 +962,7 @@ dependencies = [
 
 [[package]]
 name = "qp2p-cli"
-version = "0.1.19"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "hex",
@@ -978,7 +978,7 @@ dependencies = [
 
 [[package]]
 name = "qp2p-core"
-version = "0.1.19"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake2",
@@ -1014,7 +1014,7 @@ dependencies = [
 
 [[package]]
 name = "qp2p-deploy"
-version = "0.1.19"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "hex",

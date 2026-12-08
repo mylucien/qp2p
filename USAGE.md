@@ -96,14 +96,14 @@ qp2p init https://<你的域名>
 
 | 平台 | 文件 | 说明 |
 |---|---|---|
-| Windows 10/11 x64 | `qp2p-0.1.19-windows-x86_64.exe` | 单文件，双击打开图形界面（会弹 UAC） |
-| Linux x86_64（主流发行版） | `qp2p-0.1.19-linux-x86_64` | 需要 glibc ≥ 2.39（Ubuntu 24.04 及以上） |
-| Linux x86_64（老系统/容器） | `qp2p-0.1.19-linux-x86_64-static` | 静态链接，Debian 11/12、Alpine 都能跑 |
-| Linux aarch64（ARM64 路由器/开发板） | `qp2p-0.1.19-linux-aarch64-static` | 静态链接，OpenWrt（`aarch64_cortex-a53` 一类）直接用 |
-| Android 6.0+（含电视盒子） | `qp2p-0.1.19-android.apk` | VpnService，固定签名（同签名可直接覆盖升级）；arm64-v8a / armeabi-v7a / x86_64 三种 ABI |
+| Windows 10/11 x64 | `qp2p-0.2.0-windows-x86_64.exe` | 单文件，双击打开图形界面（会弹 UAC） |
+| Linux x86_64（主流发行版） | `qp2p-0.2.0-linux-x86_64` | 需要 glibc ≥ 2.39（Ubuntu 24.04 及以上） |
+| Linux x86_64（老系统/容器） | `qp2p-0.2.0-linux-x86_64-static` | 静态链接，Debian 11/12、Alpine 都能跑 |
+| Linux aarch64（ARM64 路由器/开发板） | `qp2p-0.2.0-linux-aarch64-static` | 静态链接，OpenWrt（`aarch64_cortex-a53` 一类）直接用 |
+| Android 6.0+（含电视盒子） | `qp2p-0.2.0-android.apk` | VpnService，固定签名（同签名可直接覆盖升级）；arm64-v8a / armeabi-v7a / x86_64 三种 ABI |
 
 自建信令服务还需要部署器（只在服务端用，客户端用不到）：
-`qp2p-deploy-0.1.19-<平台>`，同样有 `SHA256SUMS.txt` 校验。
+`qp2p-deploy-0.2.0-<平台>`，同样有 `SHA256SUMS.txt` 校验。
 
 下载后先校验：
 
@@ -114,8 +114,8 @@ sha256sum -c SHA256SUMS.txt
 Linux 安装：
 
 ```bash
-chmod +x qp2p-0.1.19-linux-x86_64-static
-sudo mv qp2p-0.1.19-linux-x86_64-static /usr/local/bin/qp2p
+chmod +x qp2p-0.2.0-linux-x86_64-static
+sudo mv qp2p-0.2.0-linux-x86_64-static /usr/local/bin/qp2p
 qp2p -V
 ```
 
@@ -208,7 +208,7 @@ qp2p up                         # Windows（管理员终端）
 拉取成员列表并逐个打洞 → 打通的节点打印出来。
 
 ```
-qp2p 0.1.19 · 网络 home
+qp2p 0.2.0 · 网络 home
 信令 https://p2p.example.com
 本机 laptop  node_id=e6659aba1e2a8fa837d9a1251ee1b584
 公网映射 120.229.55.68:6923
@@ -582,7 +582,7 @@ curl -X POST -H "x-admin-secret: $ADMIN" -H 'content-type: application/json' \
 
 ```bash
 adb connect 192.168.1.x:5555        # 盒子先在「开发者选项」里开网络调试
-adb install -r qp2p-0.1.19-android.apk
+adb install -r qp2p-0.2.0-android.apk
 ```
 
 装完电视桌面上就有 qp2p 图标（Manifest 里带了 `LEANBACK_LAUNCHER`）。
@@ -828,7 +828,7 @@ ls -l ~/.qp2p            # 属主应当是你，而不是 root
 判据只看 QUIC 自己的统计，不额外发探测包：
 
 - **我方发出了需要对方回应的帧，而对方连续 8 秒一个 UDP 包都没回** → 摘掉这条
-  直连并重拨。0.1.17 曾把这个阈值压到 3 秒，0.1.19 抬回 8 秒：4G 切换、WiFi
+  直连并重拨。0.1.17 曾把这个阈值压到 3 秒，0.2.0 抬回 8 秒：4G 切换、WiFi
   漫游造成的 3~5 秒停顿 QUIC 本来能自己恢复，不该被误杀。检测本身仍是 2 秒一轮
   扫描，所以实际是「8 秒 + 最多 2 秒」。
 - **先建后断**：到 `clamp(6×srtt, 1 秒, 3 秒)` 时只**预拨**一条新连接，旧连接
