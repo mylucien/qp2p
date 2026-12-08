@@ -19,6 +19,11 @@ use super::replay::ReplayWindow;
 /// 我们的数据面没有 QUIC 那种连接级 ack，「发了没收到」本身分不清是链路坏还是
 /// 对端无话可说。让收方每隔一秒回一个空包，这个判断才成立。
 pub const KEEPALIVE_AFTER: Duration = Duration::from_secs(1);
+/// 保活时机的随机抖动上限。
+///
+/// 几十个节点如果都在「收到包之后整 1 秒」回空包，同时在线时会在边缘形成
+/// 整齐的小脉冲——那本身就是个指纹。给每条会话错开 0~600 ms。
+const KEEPALIVE_JITTER_MS: u64 = 600;
 /// 发了包、却这么久没收到任何合法包 → 判定可疑，丢掉会话让下个包重新握手。
 ///
 /// 必须明显大于 [`KEEPALIVE_AFTER`]，否则正常单向流量会被自己抖成重握手。
@@ -48,6 +53,8 @@ pub struct Session {
     last_recv: Instant,
     /// 上一次发出包的时刻
     last_send: Instant,
+    /// 下一次该补保活的时刻（带抖动，收到包时重算）
+    keepalive_due: Instant,
     /// 上次收到包之后又发出去了几个包（不包含空保活）
     sent_since_recv: u64,
     transport: snow::StatelessTransportState,
@@ -75,6 +82,7 @@ impl Session {
             last_active: now,
             last_recv: now,
             last_send: now,
+            keepalive_due: now + keepalive_gap(),
             sent_since_recv: 0,
             transport,
             send_counter: 0,
@@ -121,6 +129,7 @@ impl Session {
         self.last_active = Instant::now();
         self.last_recv = Instant::now();
         self.sent_since_recv = 0;
+        self.keepalive_due = self.last_recv + keepalive_gap();
         Ok(n)
     }
 
@@ -139,7 +148,7 @@ impl Session {
     /// 判据是「上一次发比上一次收更早」——发完之后又收到了，就说明对端在回话，
     /// 不需要我们保活。
     pub fn needs_keepalive(&self, now: Instant) -> bool {
-        self.last_send <= self.last_recv && now.duration_since(self.last_recv) >= KEEPALIVE_AFTER
+        self.last_send <= self.last_recv && now >= self.keepalive_due
     }
 
     /// 发了数据却很久没收到任何包：链路多半是黑洞，丢掉会话让下个包重新握手。
@@ -267,6 +276,12 @@ impl SessionTable {
             }
         }
     }
+}
+
+/// 一次保活的间隔：基准 + 0~600 ms 抖动。
+fn keepalive_gap() -> Duration {
+    let jitter = rand::random::<u64>() % KEEPALIVE_JITTER_MS.max(1);
+    KEEPALIVE_AFTER + Duration::from_millis(jitter)
 }
 
 #[cfg(test)]

@@ -39,6 +39,47 @@ const DUPLICATE_INIT_WINDOW: Duration = Duration::from_secs(10);
 /// 握手多久没结果就放弃（M1 固定值；M3 起由「来包预算」驱动）。
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// 建一对 v4/v6 socket，共用同一个端口。
+///
+/// 只在 `bind` 是「0.0.0.0」时才尝试 v6：用户显式绑了某个 v4 地址，说明他就想
+/// 只在这个地址上收，多开一个 v6 反而会让候选里出现他并不期望的地址。
+///
+/// v6 socket 显式设 `IPV6_V6ONLY`：Linux 上 `[::]` 默认双栈，不设的话 v4 的包会
+/// 从两个 socket 各来一次，同一份数据被处理两遍。
+fn bind_pair(bind: SocketAddr) -> Result<(UdpSocket, Option<UdpSocket>)> {
+    let sock = std::net::UdpSocket::bind(bind).with_context(|| format!("绑定 UDP {bind} 失败"))?;
+    sock.set_nonblocking(true).context("设置非阻塞失败")?;
+    let local = sock.local_addr().context("读取本地 UDP 地址失败")?;
+    let sock = UdpSocket::from_std(sock).context("注册到 tokio 失败")?;
+
+    if !(bind.ip().is_unspecified() && bind.is_ipv4()) {
+        return Ok((sock, None));
+    }
+
+    use socket2::{Domain, Protocol, Socket, Type};
+    let v6 = (|| -> Result<UdpSocket> {
+        let s = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+        s.set_only_v6(true)?;
+        s.set_nonblocking(true)?;
+        s.bind(
+            &SocketAddr::new(
+                std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+                local.port(),
+            )
+            .into(),
+        )?;
+        UdpSocket::from_std(s.into())
+    })();
+    match v6 {
+        Ok(s) => Ok((sock, Some(s))),
+        Err(e) => {
+            // 没有 v6 的机器很常见（关掉 v6、容器里没地址）：不是错误，只是少一族
+            tracing::info!("[wire] IPv6 socket 没建起来（{e:#}），只用 IPv4");
+            Ok((sock, None))
+        }
+    }
+}
+
 pub struct WireConfig {
     pub keys: StaticKeys,
     pub network_id: String,
@@ -79,6 +120,11 @@ struct Hold {
 
 pub struct WirePeer {
     sock: Arc<UdpSocket>,
+    /// 同一个端口的 IPv6 socket（`--bind` 是 0.0.0.0 时才有）。
+    ///
+    /// 双栈的意义不在"我也能连 v6"，而在**候选里能报一条 v6 地址**：
+    /// 两个都在同一运营商 v6 网络里的节点，走 v6 能省掉 NAT 打洞这一环。
+    sock6: Option<Arc<UdpSocket>>,
     keys: StaticKeys,
     network_id: String,
     mask: [u8; TYPE_LEN],
@@ -96,16 +142,21 @@ pub struct WirePeer {
     stun_waiters: Mutex<HashMap<[u8; 12], tokio::sync::oneshot::Sender<SocketAddr>>>,
     sent_packets: AtomicU64,
     pub local_addr: SocketAddr,
+    /// v6 socket 的本地地址（有双栈时）。
+    pub local_addr6: Option<SocketAddr>,
 }
 
 impl WirePeer {
     pub async fn bind(cfg: WireConfig, bind: SocketAddr) -> Result<Arc<Self>> {
-        let sock = UdpSocket::bind(bind)
-            .await
-            .with_context(|| format!("绑定 UDP {bind} 失败"))?;
+        let (sock, sock6) = bind_pair(bind)?;
         let local_addr = sock.local_addr().context("读取本地 UDP 地址失败")?;
+        let local_addr6 = match &sock6 {
+            Some(s) => Some(s.local_addr().context("读取本地 IPv6 地址失败")?),
+            None => None,
+        };
         Ok(Arc::new(Self {
             sock: Arc::new(sock),
+            sock6: sock6.map(Arc::new),
             mask: header::type_mask(&cfg.network_id),
             prologue: handshake::prologue(&cfg.network_id),
             network_id: cfg.network_id,
@@ -118,6 +169,7 @@ impl WirePeer {
             stun_waiters: Mutex::new(HashMap::new()),
             sent_packets: AtomicU64::new(0),
             local_addr,
+            local_addr6,
         }))
     }
 
@@ -347,7 +399,16 @@ impl WirePeer {
     }
 
     pub async fn recv(&self, pkt: &mut [u8], out: &mut [u8]) -> Result<Incoming> {
-        let (n, src) = self.sock.recv_from(pkt).await.context("UDP 收包失败")?;
+        let (n, src) = match &self.sock6 {
+            Some(s6) => {
+                tokio::select! {
+                    r = self.sock.recv_from(pkt) => r,
+                    r = s6.recv_from(pkt) => r,
+                }
+            }
+            None => self.sock.recv_from(pkt).await,
+        }
+        .context("UDP 收包失败")?;
         let buf = pkt[..n].to_vec();
 
         // STUN 响应先摘出来：它不在我们自己的帧格式里，掩码校验会直接判成噪声
@@ -585,8 +646,15 @@ impl WirePeer {
     }
 
     async fn send_to(&self, buf: &[u8], dst: SocketAddr) -> Result<()> {
-        self.sock
-            .send_to(buf, dst)
+        let sock = if dst.is_ipv6() {
+            match &self.sock6 {
+                Some(s) => s,
+                None => anyhow::bail!("没有 IPv6 socket，发不到 {dst}"),
+            }
+        } else {
+            &self.sock
+        };
+        sock.send_to(buf, dst)
             .await
             .with_context(|| format!("UDP 发送到 {dst} 失败"))?;
         self.sent_packets.fetch_add(1, Ordering::Relaxed);

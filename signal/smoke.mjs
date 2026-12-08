@@ -872,6 +872,26 @@ async function runSuite(label, env, expectedStorage, clientIp, opts = {}) {
     alice: aliceIp,
   });
 
+  // v6 候选：双栈节点会同时报 v4 与 [v6]:port。v6 走另一套判据
+  // （全球单播 / ULA 放行，链路本地与组播丢弃），不能和 cf-connecting-ip 比。
+  const v6register = await call("POST", "/v1/register", {
+    token,
+    body: await signed(bob, "register", net, {
+      node_id: bob.nodeId,
+      pubkey: bob.pubkey,
+      name: "bob",
+      candidates: ["192.168.1.7:51820", "[2001:db8::1]:51820", "[fe80::1]:51820"],
+      nat_type: "cone",
+    }),
+  });
+  check(
+    "IPv6 候选被接受、链路本地被丢弃",
+    v6register.status === 200 &&
+      v6register.body.dropped_candidates?.includes("[fe80::1]:51820") &&
+      !v6register.body.dropped_candidates?.includes("[2001:db8::1]:51820"),
+    v6register.body.dropped_candidates,
+  );
+
   const emptyRegister = await call("POST", "/v1/register", {
     token,
     body: await signed(alice, "register", net, {

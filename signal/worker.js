@@ -15,7 +15,7 @@
  *   只粘代码、不绑 DO 的话，所有业务接口都会返回 503 并提示缺 ROOM。
  */
 
-const VERSION = "2.8.12";
+const VERSION = "2.8.13";
 const TOKEN_PREFIX = "qp2p1_";
 
 const OFFLINE_MS = 150_000; // 超过这个时间没心跳视为离线
@@ -2026,23 +2026,14 @@ function parseCandidates(raw, clientIp) {
   const out = [];
   const dropped = [];
   for (const item of raw) {
-    // 兼容两种写法："ip:port" 或 {"type":"srflx","addr":"ip:port"}
+    // 兼容两种写法："ip:port" / "[v6]:port" 或 {"type":"srflx","addr":"ip:port"}
     const text = (typeof item === "string" ? item : String(item?.addr ?? "")).trim();
-    if (!/^(\d{1,3}(\.\d{1,3}){3}):(\d{1,5})$/.test(text)) {
+    const parsed = parseCandidateAddr(text);
+    if (parsed === null) {
       dropped.push(text);
       continue;
     }
-    const [ip, portText] = text.split(":");
-    const port = Number(portText);
-    if (port < 1 || port > 65535) {
-      dropped.push(text);
-      continue;
-    }
-    if (ip.split(".").some((part) => Number(part) > 255 || part === "")) {
-      dropped.push(text);
-      continue;
-    }
-    if (!isDialable(ip, clientIp)) {
+    if (!isDialableText(parsed, clientIp)) {
       dropped.push(text);
       continue;
     }
@@ -2073,6 +2064,50 @@ function isPrivateV4(a, b) {
 /// 出口地址，正常部署不受影响。不这么限制的话，任意成员都能登记第三方地址，
 /// 让别的节点每 300ms 往那里发一个 1200 字节的 QUIC Initial——一个几字节的
 /// 请求就能换来上百 KB 的反射流量。
+/** 把 "ip:port" / "[v6]:port" 拆成 {ip, family, port}；不合法返回 null。 */
+function parseCandidateAddr(text) {
+  const v4 = /^(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})$/.exec(text);
+  if (v4) {
+    const ip = v4[1];
+    const port = Number(v4[2]);
+    if (port < 1 || port > 65535) return null;
+    if (ip.split(".").some((part) => Number(part) > 255 || part === "")) return null;
+    return { ip, family: 4, port };
+  }
+  const v6 = /^\[([0-9a-fA-F:]+)\]:([0-9]{1,5})$/.exec(text);
+  if (!v6) return null;
+  const ip = v6[1].toLowerCase();
+  const port = Number(v6[2]);
+  if (port < 1 || port > 65535) return null;
+  if (ip.length > 39) return null;
+  return { ip, family: 6, port };
+}
+
+/**
+ * 候选地址该不该收。
+ *
+ * v4 保持原来的规则（内网直接放行，公网必须等于来源地址）。v6 不能这么比：
+ * 双栈客户端走 v6 到达时 cf-connecting-ip 是 v6，而 STUN 拿到的是 v4 映射，
+ * 两者根本不可比。所以 v6 只看"这个地址本身是不是能用的公网/ULA 地址"，
+ * 放大风险由握手本身兜住：**没有合法 mac1 的包一律零回应**，而 mac1 的密钥
+ * 只有网络成员能看到，这条比"IP 相等"更硬。
+ */
+function isDialableText(parsed, clientIp) {
+  if (parsed.family === 6) return isDialableV6(parsed.ip);
+  return isDialable(parsed.ip, clientIp);
+}
+
+function isDialableV6(ip) {
+  if (ip === "::" || ip === "::1") return false;
+  const head = ip.split(":").find((part) => part !== "");
+  const first = parseInt((head ?? "0").padEnd(4, "0").slice(0, 4), 16);
+  // fe80::/10 链路本地（要 scope id，跨机器没意义）、ff00::/8 组播
+  if ((first & 0xffc0) === 0xfe80) return false;
+  if ((first & 0xff00) === 0xff00) return false;
+  // 2000::/3 全球单播、fc00::/7 ULA 都放行
+  return (first & 0xe000) === 0x2000 || (first & 0xfe00) === 0xfc00;
+}
+
 function isDialable(ip, clientIp) {
   const [a, b] = ip.split(".").map(Number);
   if (a === 0 || a === 127) return false;

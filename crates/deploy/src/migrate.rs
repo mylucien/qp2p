@@ -52,6 +52,11 @@ pub const CHAIN: &[Step] = &[
         tag: "v6",
         new_sqlite_classes: &[],
     },
+    // v7：候选解析接受 [v6]:port（双栈节点），DO 内 parseCandidates 改了实现。
+    Step {
+        tag: "v7",
+        new_sqlite_classes: &[],
+    },
 ];
 
 /// 链条上最新的标签。

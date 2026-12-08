@@ -1216,6 +1216,11 @@ async fn cmd_up_v2(args: &[String]) -> Result<()> {
     for addr in qp2p_core::socket::local_v4_candidates(port) {
         candidates.push(addr.to_string());
     }
+    if wire.local_addr6.is_some() {
+        for addr in qp2p_core::socket::local_v6_candidates(port) {
+            candidates.push(addr.to_string());
+        }
+    }
     candidates.sort();
     candidates.dedup();
 

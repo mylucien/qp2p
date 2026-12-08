@@ -472,6 +472,13 @@ fn candidates_of(wire: &WirePeer, public: Option<SocketAddr>) -> Vec<String> {
     for addr in crate::socket::local_v4_candidates(port) {
         out.push(addr.to_string());
     }
+    // v6 只在本机真有 v6 socket 时报：报了一条自己发不出去的地址，
+    // 对端会一直往那儿打，表现为「有候选但永远连不上」
+    if wire.local_addr6.is_some() {
+        for addr in crate::socket::local_v6_candidates(port) {
+            out.push(addr.to_string());
+        }
+    }
     out.sort();
     out.dedup();
     out
