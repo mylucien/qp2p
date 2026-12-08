@@ -288,8 +288,8 @@ async fn silent_peer_is_dropped_then_rehandshakes() {
         Err(e) => panic!("B 收包失败：{e:#}"),
     }
 
-    // 1.5 秒后 A 应当判定这条会话可疑，tick 里把它摘掉
-    tokio::time::sleep(Duration::from_millis(1700)).await;
+    // 过了可疑阈值（3 秒，覆盖保活上限 + 高 RTT）A 应当把它摘掉
+    tokio::time::sleep(Duration::from_millis(3300)).await;
     a.tick(Duration::from_secs(120)).await.unwrap();
     assert_eq!(a.session_count().await, 0, "发了没回应就该摘掉会话");
 }
