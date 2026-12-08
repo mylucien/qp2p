@@ -366,6 +366,7 @@ fn on_event(
     net: Option<crate::route::Cidr>,
     dir: &SharedDirectory,
     routes: &SharedRoutes,
+    wire: &Arc<WirePeer>,
 ) {
     match event.kind.as_str() {
         // 对端上线 / 换地址：更新目录。建连不靠这个——来包时 pump 按目录直接握手。

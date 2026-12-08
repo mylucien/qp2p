@@ -232,12 +232,6 @@ pub async fn run(
         }
     });
 
-    enum Step {
-        Idle,
-        Unreachable(Bytes),
-        Handshake([u8; 32], Vec<SocketAddr>),
-    }
-
     // 已经发起握手、但还没建成的目标：到预算时间还没会话，就给触发它的包回 ICMP。
     // dst → (触发握手的那个包, 对端公钥, 发起时刻)
     let mut waiting: FxHashMap<Ipv4Addr, (Vec<u8>, [u8; 32], Instant)> = FxHashMap::default();
@@ -289,6 +283,13 @@ pub async fn run(
 
     recv_task.abort();
     Ok(())
+}
+
+/// 处理完一个内层包之后要做的动作。
+enum Step {
+    Idle,
+    Unreachable(Bytes),
+    Handshake([u8; 32], Vec<SocketAddr>),
 }
 
 /// 处理一个内层包，返回接下来要做的动作。

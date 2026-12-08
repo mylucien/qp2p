@@ -132,12 +132,21 @@ struct Pending {
 }
 
 /// 正在握手时缓存的内层包。
-#[derive(Default)]
 struct Hold {
     packets: VecDeque<Vec<u8>>,
     bytes: usize,
     /// 什么时候开始攒的：握不上手超过 `HOLD_TTL` 就整队丢掉
     started: Instant,
+}
+
+impl Default for Hold {
+    fn default() -> Self {
+        Self {
+            packets: VecDeque::new(),
+            bytes: 0,
+            started: Instant::now(),
+        }
+    }
 }
 
 pub struct WirePeer {
@@ -666,16 +675,10 @@ impl WirePeer {
         );
 
         let mac1_at = buf.len() - MAC1_LEN;
-        // mac1 永远按「这条消息的接收方」公钥派生；resp 的接收方是本机，
-        // 所以这里必须用我方公钥（不是对端的——对端是用我方公钥算的）。
-        let expect = handshake::mac1_tag(&handshake::mac1_key(self.keys.public()), &buf[..mac1_at]);
-        if !handshake::mac1_eq(&expect, &buf[mac1_at..]) {
-            return Ok(Incoming::Ignored("resp 的 mac1 不合法"));
-        }
-
-        // 先取出 pending 的状态（但不摘表）：坏 resp 不能把正在进行的握手打断，
-        // 否则一个伪造包就能让这条握手失败一次。
-        let (mut hs, remote, local_index) = {
+        // 顺序很重要：先查 pending 存在且没超时，再验 mac1（mac1 永远按
+        // 「这条消息的接收方」公钥派生，resp 的接收方是本机），最后才摘表。
+        // 先摘再验的话，一个伪造的坏 resp 就能把正在进行的握手打断。
+        {
             let pending = self.pending.lock().await;
             let Some(entry) = pending.get(&receiver) else {
                 return Ok(Incoming::Ignored("没有对应的 pending 握手"));
@@ -683,17 +686,26 @@ impl WirePeer {
             if entry.started.elapsed() > HANDSHAKE_TIMEOUT {
                 return Ok(Incoming::Ignored("握手已超时"));
             }
-            (entry.handshake.clone(), entry.remote, entry.local_index)
-        };
+        }
+        if !handshake::mac1_eq(
+            &handshake::mac1_tag(&handshake::mac1_key(self.keys.public()), &buf[..mac1_at]),
+            &buf[mac1_at..],
+        ) {
+            return Ok(Incoming::Ignored("resp 的 mac1 不合法"));
+        }
 
+        let Some(entry) = self.pending.lock().await.remove(&receiver) else {
+            return Ok(Incoming::Ignored("没有对应的 pending 握手"));
+        };
+        let mut hs = entry.handshake;
         let mut payload = vec![0u8; buf.len()];
         if let Err(e) = hs.read_message(&buf[RESP_HEADER..mac1_at], &mut payload) {
             tracing::debug!("[wire] resp 解密失败：{e:#}");
             return Ok(Incoming::Ignored("resp 解密失败"));
         }
         let transport = hs.into_transport()?;
-        // 解密成功才摘 pending
-        self.pending.lock().await.remove(&receiver);
+        let remote = entry.remote;
+        let local_index = entry.local_index;
 
         self.table
             .lock()
