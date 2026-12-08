@@ -57,7 +57,7 @@ impl PumpRoutes {
     /// 即使不绕，v6 路由通常也更短。握手是并行发给所有候选的，
     /// 这里的顺序只决定「谁的探针先出去」——先后几十毫秒，但先到的那个
     /// 决定了建成的是哪条路径。
-    pub fn prefer_v6(addr: &mut Vec<SocketAddr>) {
+    pub fn prefer_v6(addr: &mut [SocketAddr]) {
         addr.sort_by_key(|a| !a.is_ipv6());
     }
 
