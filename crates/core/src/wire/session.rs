@@ -13,6 +13,17 @@ use rustc_hash::FxHashMap;
 
 use super::replay::ReplayWindow;
 
+/// 单向流量时，收方补一个空包的时间。
+///
+/// 没有这个，纯「只发不收」的应用（推大文件、单向推流）会让发方以为对端死了：
+/// 我们的数据面没有 QUIC 那种连接级 ack，「发了没收到」本身分不清是链路坏还是
+/// 对端无话可说。让收方每隔一秒回一个空包，这个判断才成立。
+pub const KEEPALIVE_AFTER: Duration = Duration::from_secs(1);
+/// 发了包、却这么久没收到任何合法包 → 判定可疑，丢掉会话让下个包重新握手。
+///
+/// 必须明显大于 [`KEEPALIVE_AFTER`]，否则正常单向流量会被自己抖成重握手。
+pub const SUSPECT_AFTER: Duration = Duration::from_millis(1500);
+
 /// 到点就该重协商，避免同一把密钥用太久。
 pub const REKEY_AFTER: Duration = Duration::from_secs(120);
 /// 超过这个时间还没重协商成功的会话不再用来发新包（还能收，避免把在途数据掐断）。
@@ -33,6 +44,12 @@ pub struct Session {
     pub received: u64,
     established: Instant,
     last_active: Instant,
+    /// 上一次收到包的时刻（发空包保活的判据）
+    last_recv: Instant,
+    /// 上一次发出包的时刻
+    last_send: Instant,
+    /// 上次收到包之后又发出去了几个包（不包含空保活）
+    sent_since_recv: u64,
     transport: snow::StatelessTransportState,
     send_counter: u64,
     replay: ReplayWindow,
@@ -56,6 +73,9 @@ impl Session {
             received: 0,
             established: now,
             last_active: now,
+            last_recv: now,
+            last_send: now,
+            sent_since_recv: 0,
             transport,
             send_counter: 0,
             replay: ReplayWindow::new(),
@@ -80,6 +100,11 @@ impl Session {
             .context("会话计数器溢出，必须重协商")?;
         self.sent = self.sent.saturating_add(1);
         self.last_active = Instant::now();
+        self.last_send = Instant::now();
+        // 空包是保活，不算「发了数据等回应」
+        if !plain.is_empty() {
+            self.sent_since_recv = self.sent_since_recv.saturating_add(1);
+        }
         Ok(n)
     }
 
@@ -94,6 +119,8 @@ impl Session {
             .context("会话解密失败（报文被改或密钥已换）")?;
         self.received = self.received.saturating_add(1);
         self.last_active = Instant::now();
+        self.last_recv = Instant::now();
+        self.sent_since_recv = 0;
         Ok(n)
     }
 
@@ -166,6 +193,46 @@ impl SessionTable {
                 self.by_remote.remove(&s.remote_public);
             }
         }
+    }
+
+    /// 只有收、没有发：该补一个空包，否则对端会把「发了没回应」当成黑洞。
+    ///
+    /// 判据是「上一次发比上一次收更早」——发完之后又收到了，就说明对端在回话，
+    /// 不需要我们保活。
+    pub fn needs_keepalive(&self, now: Instant) -> bool {
+        self.last_send <= self.last_recv && now.duration_since(self.last_recv) >= KEEPALIVE_AFTER
+    }
+
+    /// 发了数据却很久没收到任何包：链路多半是黑洞，丢掉会话让下个包重新握手。
+    ///
+    /// 阈值必须大于 [`KEEPALIVE_AFTER`]：对端收到数据后会在一秒内回空包，
+    /// 正常单向流量因此永远不会触发这里。
+    pub fn suspicious(&self, now: Instant) -> bool {
+        self.sent_since_recv > 0 && now.duration_since(self.last_recv) >= SUSPECT_AFTER
+    }
+
+    /// 挑出需要保活 / 判定可疑的会话，并直接丢掉可疑的那些。
+    ///
+    /// 返回 `(需要补空包的端点, 丢掉了几条可疑会话)`。丢掉之后下个内层包会重新
+    /// 握手——握手包本身就是探针，所以不需要单独的「重打洞」路径。
+    pub fn maintain(&mut self, now: Instant) -> (Vec<(SocketAddr, [u8; 32])>, usize) {
+        let keepalive: Vec<(SocketAddr, [u8; 32])> = self
+            .by_index
+            .values()
+            .filter(|s| s.needs_keepalive(now))
+            .map(|s| (s.endpoint, s.remote_public))
+            .collect();
+
+        let suspect: Vec<u32> = self
+            .by_index
+            .values()
+            .filter(|s| s.suspicious(now))
+            .map(|s| s.local_index)
+            .collect();
+        for index in &suspect {
+            self.remove_index(*index);
+        }
+        (keepalive, suspect.len())
     }
 
     /// 丢掉空闲太久的会话（不检测、不保活，下次有包再握）。
@@ -259,6 +326,54 @@ mod tests {
         assert!(bob.roam_to(moved));
         assert_eq!(bob.endpoint, moved);
         assert!(!bob.roam_to(moved), "同一地址不该算漫游");
+    }
+
+    /// 单向流量：只收的一方该补保活，只发的一方在没回应时被判可疑。
+    #[test]
+    fn keepalive_and_suspect_split_one_way_traffic() {
+        let a = StaticKeys::generate();
+        let b = StaticKeys::generate();
+        let pro = prologue("home");
+        let psk = default_psk("home", b.public());
+        let mut init = Handshake::initiator(&a, b.public(), &psk, &pro).unwrap();
+        let mut resp = Handshake::responder(&b, &psk, &pro).unwrap();
+        let mut buf = [0u8; 256];
+        let n = init.write_message(&[], &mut buf).unwrap();
+        let mut payload = [0u8; 256];
+        resp.read_message(&buf[..n], &mut payload).unwrap();
+        let n2 = resp.write_message(&[], &mut buf).unwrap();
+        init.read_message(&buf[..n2], &mut payload).unwrap();
+
+        let mut sender = Session::new(
+            1,
+            2,
+            *b.public(),
+            endpoint(),
+            init.into_transport().unwrap(),
+        );
+        let mut receiver = Session::new(
+            2,
+            1,
+            *a.public(),
+            endpoint(),
+            resp.into_transport().unwrap(),
+        );
+        let t0 = Instant::now();
+        let mut ct = [0u8; 256];
+        let mut out = [0u8; 256];
+
+        // 发方向：发了一个包，对端还没回。刚发完不算可疑。
+        let clen = sender.seal(b"data", &mut ct).unwrap();
+        assert!(!sender.suspicious(t0));
+        assert!(!sender.needs_keepalive(t0), "自己刚发过，不需要保活别人");
+
+        // 收方向：收到了包、自己还没发过 → 一秒后要补保活
+        receiver.open(0, &ct[..clen], &mut out).unwrap();
+        assert!(!receiver.needs_keepalive(t0));
+        assert!(receiver.needs_keepalive(t0 + Duration::from_secs(2)));
+
+        // 发方向：把时间推过可疑阈值
+        assert!(sender.suspicious(t0 + Duration::from_secs(2)));
     }
 
     #[test]

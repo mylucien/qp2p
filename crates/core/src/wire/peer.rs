@@ -239,7 +239,14 @@ impl WirePeer {
         Ok(false)
     }
 
-    /// 收一个包并处理。`pkt` 是原始报文缓冲，`out` 是解密后的内层包。
+    /// 给某个会话发一个空包（只收到、自己没发时用）。
+    ///
+    /// 空内层包在收端会被识别成保活（长度 0），不会写进 TUN。
+    async fn send_keepalive(&self, remote: &[u8; 32]) -> Result<()> {
+        self.send(remote, &[]).await?;
+        Ok(())
+    }
+
     /// 已经和这个对端（按 X25519 公钥认）有可用会话了吗。
     ///
     /// 只给会话循环选定时器节拍用：没有会话 = 有对端还没连上，转得快一点。
@@ -544,6 +551,18 @@ impl WirePeer {
             .lock()
             .await
             .retain(|_, p| p.started.elapsed() <= HANDSHAKE_TIMEOUT);
+
+        // 单向流量补空包 / 黑洞会话摘除。两条都靠「会话自己的收发时间」判断，
+        // 不需要 QUIC 那种连接级 ack。
+        let (keepalives, suspect) = self.table.lock().await.maintain(Instant::now());
+        for (_endpoint, remote) in keepalives {
+            if let Err(e) = self.send_keepalive(&remote).await {
+                tracing::debug!("[wire] 保活发送失败：{e:#}");
+            }
+        }
+        if suspect > 0 {
+            tracing::info!("[wire] {suspect} 条会话发了没回应，摘掉等重新握手");
+        }
 
         let dropped = self.table.lock().await.drop_idle(idle);
         self.recent

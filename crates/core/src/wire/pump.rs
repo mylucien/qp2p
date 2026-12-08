@@ -178,6 +178,10 @@ pub async fn run(
         loop {
             match recv_peer.recv(&mut pkt, &mut out).await {
                 Ok(Incoming::Data { len, .. }) => {
+                    // 空内层包是对端的保活（单向流量时补的），不写进 TUN
+                    if len == 0 {
+                        continue;
+                    }
                     if to_tun
                         .send(Bytes::copy_from_slice(&out[..len]))
                         .await
