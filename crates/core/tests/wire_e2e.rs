@@ -277,7 +277,8 @@ async fn silent_peer_is_dropped_then_rehandshakes() {
     assert!(a.send(&b_pub, b"hello").await.unwrap());
     match b.recv(&mut pkt, &mut out).await {
         Ok(Incoming::Data { len, .. }) => assert_eq!(&out[..len], b"hello"),
-        other => panic!("B 没收到数据：{}", describe(&other)),
+        Ok(other) => panic!("B 收到的是 {}，不是数据", describe(&other)),
+        Err(e) => panic!("B 收包失败：{e:#}"),
     }
 
     // 1.5 秒后 A 应当判定这条会话可疑，tick 里把它摘掉
