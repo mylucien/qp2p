@@ -158,7 +158,7 @@ impl Runner {
                         if event.seq > cursor {
                             cursor = event.seq;
                         }
-                        on_event(&event, net, &dir, &routes);
+                        on_event(&event, net, &dir, &routes, &wire);
                     }
                     WsFeed::Online => {
                         if !ws_up {
@@ -329,18 +329,31 @@ impl Runner {
             } else {
                 TICK_IDLE
             };
-            pending = match ws_run.as_mut() {
-                Some(run) => {
-                    tokio::select! {
-                        _ = tokio::time::sleep(period) => None,
-                        item = run.rx.recv() => item,
+            let closed = match ws_run.as_mut() {
+                Some(run) => tokio::select! {
+                    _ = tokio::time::sleep(period) => false,
+                    item = run.rx.recv() => {
+                        match item {
+                            Some(item) => {
+                                pending = Some(item);
+                                false
+                            }
+                            // 通道关了 = 后台任务已经彻底退出。不处理的话下一轮
+                            // select! 会立刻返回，变成 100% CPU 的空转且永不重连。
+                            None => true,
+                        }
                     }
-                }
+                },
                 None => {
                     tokio::time::sleep(period).await;
-                    None
+                    false
                 }
             };
+            if closed {
+                tracing::warn!("[runner] 长连接任务已退出，5 秒后重建");
+                ws_run = None;
+                ws_retry_at = Some(Instant::now() + Duration::from_secs(5));
+            }
         }
 
         notify.say("· 会话已停止");
@@ -369,9 +382,42 @@ fn on_event(
                 sync_routes(&guard, routes);
             }
         }
-        // 对端要求撮合：v2 不需要任何应答动作，它马上会把握手包发过来
+        // 对端要求撮合：**必须也向它的候选发探针**。
+        //
+        // 只等它打过来是不够的：对称 NAT / 双硬 NAT 下，只有我们这边也发过包，
+        // 对方的入包才会被自己那侧的 NAT 放行。设计稿 §3 的「收到推送立即发探针」
+        // 就是这个意思。
         "punch_request" => {
-            tracing::debug!("[runner] 对端请求撮合，等它的握手包即可");
+            let Some(rec) = record_from_event(event, net) else {
+                return;
+            };
+            let Some(key) = rec.pubkey else { return };
+            let endpoints: Vec<SocketAddr> = rec
+                .candidates
+                .iter()
+                .filter_map(|c| c.trim().parse().ok())
+                .collect();
+            // 目录里已经有更全的候选时以目录为准（事件可能只有一半）
+            let endpoints = {
+                let guard = dir.read().unwrap_or_else(|e| e.into_inner());
+                match guard.get(&rec.virtual_ip) {
+                    Some(e) if !e.candidates.is_empty() => e.candidates.clone(),
+                    _ => endpoints,
+                }
+            };
+            if endpoints.is_empty() {
+                return;
+            }
+            let wire = wire.clone();
+            tokio::spawn(async move {
+                // 1 秒节流由 ensure_connected 自己做
+                if let Err(e) = wire
+                    .ensure_connected(key, &endpoints, Duration::from_secs(1))
+                    .await
+                {
+                    tracing::debug!("[runner] 应答撮合失败：{e:#}");
+                }
+            });
         }
         _ => {}
     }
@@ -425,6 +471,11 @@ fn record_from_event(event: &Event, net: Option<crate::route::Cidr>) -> Option<P
         })?;
     Some(PeerRecord {
         node_id: node_id.to_string(),
+        name: event
+            .str("name")
+            .or_else(|| event.str("from_name"))
+            .unwrap_or("")
+            .to_string(),
         pubkey: event.str("x25519").and_then(parse_key),
         virtual_ip: ip,
         candidates: event.strings("candidates").to_vec(),
@@ -440,6 +491,7 @@ fn parse_key(text: &str) -> Option<[u8; 32]> {
 fn peer_record(peer: &PeerInfo) -> PeerRecord {
     PeerRecord {
         node_id: peer.node_id.clone(),
+        name: peer.name.clone(),
         pubkey: parse_key(&peer.x25519),
         virtual_ip: peer
             .virtual_ip

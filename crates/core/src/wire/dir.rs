@@ -17,6 +17,8 @@ use rustc_hash::FxHashMap;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerRecord {
     pub node_id: String,
+    /// 显示名（只用于日志与 UI，不参与握手）
+    pub name: String,
     /// X25519 静态公钥（32 字节）。空表示对端是老版本、没报公钥。
     pub pubkey: Option<[u8; 32]>,
     pub virtual_ip: Ipv4Addr,
@@ -29,6 +31,7 @@ pub struct PeerRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub node_id: String,
+    pub name: String,
     pub pubkey: [u8; 32],
     pub candidates: Vec<SocketAddr>,
     pub online: bool,
@@ -110,6 +113,9 @@ impl Directory {
                         entry.node_id = rec.node_id.clone();
                         changed = true;
                     }
+                    if !rec.name.is_empty() {
+                        entry.name = rec.name.clone();
+                    }
                     if let Some(key) = rec.pubkey {
                         if entry.pubkey != key {
                             entry.pubkey = key;
@@ -136,6 +142,7 @@ impl Directory {
                         rec.virtual_ip,
                         Entry {
                             node_id: rec.node_id.clone(),
+                            name: rec.name.clone(),
                             pubkey,
                             candidates: parse_all(&rec.candidates),
                             online: rec.online,
@@ -176,6 +183,9 @@ impl Directory {
                 if entry.node_id != rec.node_id {
                     entry.node_id = rec.node_id.clone();
                 }
+                if !rec.name.is_empty() {
+                    entry.name = rec.name.clone();
+                }
                 if !addrs.is_empty() && entry.candidates != addrs {
                     entry.candidates = addrs;
                     changed = true;
@@ -191,6 +201,7 @@ impl Directory {
                     rec.virtual_ip,
                     Entry {
                         node_id: rec.node_id.clone(),
+                        name: rec.name.clone(),
                         pubkey,
                         candidates: addrs,
                         online: rec.online,
@@ -227,6 +238,7 @@ mod tests {
     fn rec(ip: [u8; 4], node: &str, k: Option<u8>, cands: &[&str], online: bool) -> PeerRecord {
         PeerRecord {
             node_id: node.to_string(),
+            name: node.to_string(),
             pubkey: k.map(key),
             virtual_ip: Ipv4Addr::from(ip),
             candidates: cands.iter().map(|s| s.to_string()).collect(),

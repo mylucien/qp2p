@@ -32,6 +32,11 @@ const RESP_HEADER: usize = TYPE_LEN + 2 * INDEX_LEN;
 /// 等握手时最多缓存多少内层包 / 多少字节。超过就丢最旧的：TCP 会自己重传。
 pub const HOLD_PACKETS: usize = 40;
 pub const HOLD_BYTES: usize = 64 * 1024;
+/// init 限速：每个源 IP 每秒补 10 个令牌，最多攒 20 个。
+const INIT_RATE: f32 = 10.0;
+const INIT_BURST: f32 = 20.0;
+/// 持有队列最长存活：超过就丢。重传交给 TCP，别把过期包灌出去。
+const HOLD_TTL: Duration = Duration::from_secs(10);
 
 /// 同一对端在这个窗口内重复发 init，视为重传，不再换密钥。
 const DUPLICATE_INIT_WINDOW: Duration = Duration::from_secs(10);
@@ -105,6 +110,20 @@ pub enum Incoming {
     Ignored(&'static str),
 }
 
+/// 极简令牌桶：容量 20、每秒补 10。
+struct Bucket {
+    tokens: f32,
+    at: Instant,
+}
+
+/// 上次回给某个对端的 resp，用来应对 init 重传。
+struct RecentResp {
+    /// 对端在这条 init 里用的 sender_index：不同说明它重开了握手，不是重传
+    sender: u32,
+    pkt: Vec<u8>,
+    at: Instant,
+}
+
 struct Pending {
     remote: [u8; 32],
     handshake: Handshake,
@@ -117,6 +136,8 @@ struct Pending {
 struct Hold {
     packets: VecDeque<Vec<u8>>,
     bytes: usize,
+    /// 什么时候开始攒的：握不上手超过 `HOLD_TTL` 就整队丢掉
+    started: Instant,
 }
 
 pub struct WirePeer {
@@ -134,8 +155,19 @@ pub struct WirePeer {
     table: Mutex<SessionTable>,
     pending: Mutex<HashMap<u32, Pending>>,
     hold: Mutex<HashMap<[u8; 32], Hold>>,
-    /// 最近一次成功完成握手的对端（用于「重复 init 去重」）。
-    recent: Mutex<HashMap<[u8; 32], Instant>>,
+    /// 最近一次握手回出去的 resp，按对端公钥缓存。
+    ///
+    /// 对端重传 init 时原样重发这一条——resp 丢一次不该让握手卡 10 秒。
+    /// 只在 (对端, sender_index) 都相同、且还在窗口内时才当重传。
+    resps: Mutex<HashMap<[u8; 32], RecentResp>>,
+    /// 公钥 → 虚拟地址的解析器（由外壳注入，指向对端目录）。
+    ///
+    /// 用它而不是让会话表存一份：目录会随信令变，两边存两份迟早不一致。
+    ip_resolver:
+        std::sync::OnceLock<Arc<dyn Fn([u8; 32]) -> Option<std::net::Ipv4Addr> + Send + Sync>>,
+    /// 每个源 IP 的 init 令牌桶：mac1 的密钥由公开的接收方公钥派生，
+    /// 网络里任何成员都能灌 init 烧 responder 的两次 X25519。
+    init_buckets: Mutex<HashMap<IpAddr, Bucket>>,
     /// 等 STUN 响应的槽位，按 txid 索引。
     ///
     /// STUN 必须在**隧道这个 socket** 上做：另起一个端口学到的映射属于那个端口，
@@ -166,7 +198,9 @@ impl WirePeer {
             table: Mutex::new(SessionTable::default()),
             pending: Mutex::new(HashMap::new()),
             hold: Mutex::new(HashMap::new()),
-            recent: Mutex::new(HashMap::new()),
+            resps: Mutex::new(HashMap::new()),
+            ip_resolver: std::sync::OnceLock::new(),
+            init_buckets: Mutex::new(HashMap::new()),
             stun_waiters: Mutex::new(HashMap::new()),
             sent_packets: AtomicU64::new(0),
             local_addr,
@@ -242,8 +276,15 @@ impl WirePeer {
         endpoints: &[SocketAddr],
         gap: Duration,
     ) -> Result<bool> {
-        if self.table.lock().await.by_remote(&remote).is_some() {
-            return Ok(false);
+        // 有会话还不够：过了宽限期的会话只能收、不能发（REKEY_GRACE）。
+        // 只看「有没有会话」的话，一条持续有流量的会话活到 180 秒后就再也不会
+        // 重握手——出方向静默停死，而且永远自愈不了（ping 能稳定复现）。
+        match self.table.lock().await.usable(&remote) {
+            Some(true) => return Ok(false),
+            Some(false) => {
+                tracing::debug!("[wire] 会话过了重协商宽限期，重新握手");
+            }
+            None => {}
         }
         {
             let pending = self.pending.lock().await;
@@ -287,7 +328,10 @@ impl WirePeer {
             return Ok(true);
         }
         let mut hold = self.hold.lock().await;
-        let slot = hold.entry(*remote).or_default();
+        let slot = hold.entry(*remote).or_insert_with(|| Hold {
+            started: Instant::now(),
+            ..Hold::default()
+        });
         while slot.packets.len() >= HOLD_PACKETS
             || (slot.bytes + payload.len() > HOLD_BYTES && !slot.packets.is_empty())
         {
@@ -306,6 +350,32 @@ impl WirePeer {
     async fn send_keepalive(&self, remote: &[u8; 32]) -> Result<()> {
         self.send(remote, &[]).await?;
         Ok(())
+    }
+
+    /// 注入「公钥 → 虚拟地址」的解析器（启动时调用一次）。
+    pub fn set_ip_resolver(
+        &self,
+        f: Arc<dyn Fn([u8; 32]) -> Option<std::net::Ipv4Addr> + Send + Sync>,
+    ) {
+        let _ = self.ip_resolver.set(f);
+    }
+
+    /// 这个源 IP 现在允许处理一条 init 吗。
+    async fn allow_init(&self, ip: IpAddr) -> bool {
+        let mut buckets = self.init_buckets.lock().await;
+        let b = buckets.entry(ip).or_insert(Bucket {
+            tokens: INIT_BURST,
+            at: Instant::now(),
+        });
+        let now = Instant::now();
+        let elapsed = now.duration_since(b.at).as_secs_f32();
+        b.tokens = (b.tokens + elapsed * INIT_RATE).min(INIT_BURST);
+        b.at = now;
+        if b.tokens < 1.0 {
+            return false;
+        }
+        b.tokens -= 1.0;
+        true
     }
 
     /// 已经和这个对端（按 X25519 公钥认）有可用会话了吗。
@@ -467,6 +537,21 @@ impl WirePeer {
             }
         };
         let remote = session.remote_public;
+        let expected = self.ip_resolver.get().and_then(|f| f(&remote));
+        // 内层源地址必须是这个对端的虚拟地址：同一个网络里谁都能构造内层包，
+        // 不校验就等于允许成员之间互相冒用 IP
+        if let Some(want) = expected {
+            match crate::route::ip::parse(&out[..len]) {
+                Some(pkt) if pkt.src == want => {}
+                _ => {
+                    tracing::debug!(
+                        "[wire] 内层源地址与 {} 的虚拟地址 {want} 不符，丢弃",
+                        hex::encode(&remote[..8])
+                    );
+                    return Ok(Incoming::Ignored("内层源地址不符"));
+                }
+            }
+        }
         // 成功解密 = 身份已被 AEAD 确认，源地址变了就是漫游
         if session.roam_to(src) {
             tracing::info!("[wire] 对端漫游 → {src}");
@@ -479,6 +564,10 @@ impl WirePeer {
     }
 
     async fn on_init(&self, buf: &[u8], src: SocketAddr) -> Result<Incoming> {
+        // 最便宜的检查放最前面：限速不通过连 mac1 都不算
+        if !self.allow_init(src.ip()).await {
+            return Ok(Incoming::Ignored("init 限速"));
+        }
         let min = INIT_HEADER + MAC1_LEN + 32;
         if buf.len() < min {
             return Ok(Incoming::Ignored("init 太短"));
@@ -508,14 +597,20 @@ impl WirePeer {
             return Ok(Incoming::Ignored("init 没有带静态公钥"));
         };
 
-        // 幂等：刚跟这个对端建成过会话，就当成重传，不再换密钥
+        // 重传的 init：把上次那条 resp 原样重发，而不是「有会话就装死」。
+        //
+        // 只按对端公钥一刀切会有两个后果：①resp 丢一次，对端重传的 init 全被吞，
+        // 一次丢包 = 10 秒不可用；②对端掉了状态再发 init，我们静默不理，两边
+        // 会话状态长期不对称。按 (对端, 它这次用的 sender_index) 认，才是重传。
         {
-            let recent = self.recent.lock().await;
-            if recent
-                .get(&remote)
-                .is_some_and(|at| at.elapsed() < DUPLICATE_INIT_WINDOW)
-            {
-                return Ok(Incoming::Ignored("重复 init（已有会话）"));
+            let cached = self.resps.lock().await;
+            if let Some(entry) = cached.get(&remote) {
+                if entry.sender == sender && entry.at.elapsed() < DUPLICATE_INIT_WINDOW {
+                    let pkt = entry.pkt.clone();
+                    drop(cached);
+                    self.send_to(&pkt, src).await?;
+                    return Ok(Incoming::Ignored("重复 init（重发缓存的 resp）"));
+                }
             }
         }
 
@@ -537,7 +632,14 @@ impl WirePeer {
             .lock()
             .await
             .insert(Session::new(local_index, sender, remote, src, transport));
-        self.recent.lock().await.insert(remote, Instant::now());
+        self.resps.lock().await.insert(
+            remote,
+            RecentResp {
+                sender,
+                pkt: pkt.clone(),
+                at: Instant::now(),
+            },
+        );
         self.send_to(&pkt, src).await?;
         self.flush_hold(&remote).await?;
 
@@ -563,13 +665,6 @@ impl WirePeer {
                 .expect("长度已校验"),
         );
 
-        let mut pending = self.pending.lock().await;
-        let Some(entry) = pending.remove(&receiver) else {
-            return Ok(Incoming::Ignored("没有对应的 pending 握手"));
-        };
-        if entry.started.elapsed() > HANDSHAKE_TIMEOUT {
-            return Ok(Incoming::Ignored("握手已超时"));
-        }
         let mac1_at = buf.len() - MAC1_LEN;
         // mac1 永远按「这条消息的接收方」公钥派生；resp 的接收方是本机，
         // 所以这里必须用我方公钥（不是对端的——对端是用我方公钥算的）。
@@ -578,23 +673,32 @@ impl WirePeer {
             return Ok(Incoming::Ignored("resp 的 mac1 不合法"));
         }
 
-        let mut hs = entry.handshake;
+        // 先取出 pending 的状态（但不摘表）：坏 resp 不能把正在进行的握手打断，
+        // 否则一个伪造包就能让这条握手失败一次。
+        let (mut hs, remote, local_index) = {
+            let pending = self.pending.lock().await;
+            let Some(entry) = pending.get(&receiver) else {
+                return Ok(Incoming::Ignored("没有对应的 pending 握手"));
+            };
+            if entry.started.elapsed() > HANDSHAKE_TIMEOUT {
+                return Ok(Incoming::Ignored("握手已超时"));
+            }
+            (entry.handshake.clone(), entry.remote, entry.local_index)
+        };
+
         let mut payload = vec![0u8; buf.len()];
         if let Err(e) = hs.read_message(&buf[RESP_HEADER..mac1_at], &mut payload) {
-            drop(pending);
             tracing::debug!("[wire] resp 解密失败：{e:#}");
             return Ok(Incoming::Ignored("resp 解密失败"));
         }
         let transport = hs.into_transport()?;
-        let remote = entry.remote;
-        let local_index = entry.local_index;
-        drop(pending);
+        // 解密成功才摘 pending
+        self.pending.lock().await.remove(&receiver);
 
         self.table
             .lock()
             .await
             .insert(Session::new(local_index, sender, remote, src, transport));
-        self.recent.lock().await.insert(remote, Instant::now());
         self.flush_hold(&remote).await?;
 
         Ok(Incoming::Handshake {
@@ -639,10 +743,18 @@ impl WirePeer {
         }
 
         let dropped = self.table.lock().await.drop_idle(idle);
-        self.recent
+        self.resps
             .lock()
             .await
-            .retain(|_, at| at.elapsed() < DUPLICATE_INIT_WINDOW * 6);
+            .retain(|_, r| r.at.elapsed() < DUPLICATE_INIT_WINDOW * 6);
+        // 持有队列也要有过期：握不上手的对端会一直占着最多 64KB，
+        // 而且握手几分钟后才成功时，会把早已过期的 TCP 包按序灌出去
+        self.hold.lock().await.retain(|_, h| {
+            if h.packets.is_empty() {
+                return false;
+            }
+            h.started.elapsed() < HOLD_TTL
+        });
 
         if dropped > 0 {
             tracing::debug!("[wire] 丢弃 {dropped} 条空闲会话");

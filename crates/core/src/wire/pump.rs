@@ -6,7 +6,7 @@
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use bytes::Bytes;
@@ -17,6 +17,12 @@ use super::MAX_PACKET;
 
 /// 同一个对端的两次握手尝试之间至少隔这么久，避免每个包都发一轮 init。
 const CONNECT_GAP: Duration = Duration::from_secs(1);
+/// 发起握手后等这么久还没有会话，就给触发它的那个包回 ICMP 不可达。
+///
+/// 设计稿 §3.4 的「握手预算」：应用不该为了一个连不上的对端干等 TCP 重传。
+const HANDSHAKE_BUDGET: Duration = Duration::from_secs(3);
+/// 握手完成时回调：`(对端公钥, 端点)`。外壳用它打印「✓ 直连已建立」。
+pub type LinkNotice = Arc<dyn Fn([u8; 32], SocketAddr) + Send + Sync>;
 
 /// 运行时可更新的映射表。
 ///
@@ -172,16 +178,24 @@ async fn route_packet(
 }
 
 /// 跑起来，直到 TUN 关闭或对端收包循环出错。
+///
+/// `link` 为 `None` 表示没有虚拟网卡（`--punch-only` 或 TUN 建失败）：这时仍然
+/// 要跑——收包循环就在这个函数里，没有它连 STUN 响应和握手都收不到。
+///
+/// 这条循环是数据面里**唯一**不能因为一次发送失败就退出的地方：漫游瞬间的
+/// `ENETUNREACH` / `EMSGSIZE` 只该丢这一个包，不该让整条隧道静默死掉。
 pub async fn run(
     peer: Arc<WirePeer>,
-    mut link: crate::route::TunLink,
+    link: Option<crate::route::TunLink>,
     routes: SharedRoutes,
     idle: Duration,
+    notice: Option<LinkNotice>,
 ) -> Result<()> {
-    let to_tun = link.to_tun.clone();
-    let recv_peer = peer.clone();
+    let to_tun = link.as_ref().map(|l| l.to_tun.clone());
+    let mut from_tun = link.map(|l| l.from_tun);
 
-    // 收：UDP → 解密 → 写 TUN
+    // 收：UDP → 解密 → 写回 TUN（没有 TUN 时就只维护会话与保活）
+    let recv_peer = peer.clone();
     let recv_task = tokio::spawn(async move {
         let mut pkt = vec![0u8; MAX_PACKET];
         let mut out = vec![0u8; MAX_PACKET];
@@ -192,12 +206,10 @@ pub async fn run(
                     if len == 0 {
                         continue;
                     }
-                    if to_tun
-                        .send(Bytes::copy_from_slice(&out[..len]))
-                        .await
-                        .is_err()
-                    {
-                        break;
+                    if let Some(tx) = &to_tun {
+                        if tx.send(Bytes::copy_from_slice(&out[..len])).await.is_err() {
+                            break;
+                        }
                     }
                 }
                 Ok(Incoming::Handshake { remote, endpoint }) => {
@@ -205,6 +217,9 @@ pub async fn run(
                         "[wire] 握手完成：{} @ {endpoint}",
                         hex::encode(&remote[..8])
                     );
+                    if let Some(cb) = &notice {
+                        cb(remote, endpoint);
+                    }
                 }
                 Ok(Incoming::Ignored(reason)) => {
                     tracing::trace!("[wire] 丢弃：{reason}");
@@ -217,54 +232,155 @@ pub async fn run(
         }
     });
 
-    // 发：TUN → 查表 → 加密发出去；没会话就先发握手并缓存。
-    //
-    // select 的两个分支都不 await 别的东西：TUN 包的后续动作（回 ICMP、
-    // 发握手）放到 select 之后做，免得在持有 `link.from_tun` 的借用时又去借
-    // 整个 `link`。
     enum Step {
         Idle,
         Unreachable(Bytes),
-        Connect([u8; 32], Vec<SocketAddr>),
+        Handshake([u8; 32], Vec<SocketAddr>),
     }
+
+    // 已经发起握手、但还没建成的目标：到预算时间还没会话，就给触发它的包回 ICMP。
+    // dst → (触发握手的那个包, 对端公钥, 发起时刻)
+    let mut waiting: FxHashMap<Ipv4Addr, (Vec<u8>, [u8; 32], Instant)> = FxHashMap::default();
 
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     loop {
-        let step = tokio::select! {
-            packet = link.from_tun.recv() => {
-                let Some(packet) = packet else { break };
-                match route_packet(&peer, &routes, &packet).await? {
-                    Routed::Sent => Step::Idle,
-                    Routed::NoRoute(dst) | Routed::NoEndpoints(dst) => {
-                        match unreachable_reply(&packet, dst) {
-                            Some(reply) => Step::Unreachable(reply),
-                            None => Step::Idle,
-                        }
+        let step = match from_tun.as_mut() {
+            Some(from_tun) => {
+                tokio::select! {
+                    packet = from_tun.recv() => {
+                        let Some(packet) = packet else { break };
+                        await_step(&peer, &routes, &packet, &mut waiting).await
                     }
-                    Routed::Handshake(remote, endpoints) => Step::Connect(remote, endpoints),
+                    _ = ticker.tick() => {
+                        if let Err(e) = peer.tick(idle).await {
+                            tracing::warn!("[wire] 维护失败：{e:#}");
+                        }
+                        expire_waiting(&peer, &to_tun, &mut waiting).await;
+                        Step::Idle
+                    }
                 }
             }
-            _ = ticker.tick() => {
-                peer.tick(idle).await?;
+            None => {
+                ticker.tick().await;
+                if let Err(e) = peer.tick(idle).await {
+                    tracing::warn!("[wire] 维护失败：{e:#}");
+                }
+                expire_waiting(&peer, &to_tun, &mut waiting).await;
                 Step::Idle
             }
         };
+
         match step {
             Step::Idle => {}
             Step::Unreachable(reply) => {
-                if link.to_tun.send(reply).await.is_err() {
-                    break;
+                if let Some(tx) = &to_tun {
+                    if tx.send(reply).await.is_err() {
+                        break;
+                    }
                 }
             }
-            Step::Connect(remote, endpoints) => {
-                peer.ensure_connected(remote, &endpoints, CONNECT_GAP)
-                    .await?;
+            Step::Handshake(remote, endpoints) => {
+                if let Err(e) = peer.ensure_connected(remote, &endpoints, CONNECT_GAP).await {
+                    tracing::debug!("[wire] 发起握手失败：{e:#}");
+                }
             }
         }
     }
 
     recv_task.abort();
     Ok(())
+}
+
+/// 处理一个内层包，返回接下来要做的动作。
+async fn await_step(
+    peer: &Arc<WirePeer>,
+    routes: &SharedRoutes,
+    packet: &[u8],
+    waiting: &mut FxHashMap<Ipv4Addr, (Vec<u8>, [u8; 32], Instant)>,
+) -> Step {
+    let Some(dst) = ipv4_dst(packet) else {
+        // 不是可路由的 v4 包（v6 / 截断 / 坏 IHL）：静默丢弃，
+        // 这些不是「对端不可达」，回 ICMP 反而误导应用
+        return Step::Idle;
+    };
+    let (remote, endpoints) = {
+        let table = match routes.read() {
+            Ok(t) => t,
+            Err(e) => e.into_inner(),
+        };
+        match table.remote_for(dst) {
+            Some(remote) => (
+                Some(remote),
+                table.endpoints_for(&remote).cloned().unwrap_or_default(),
+            ),
+            None => (None, Vec::new()),
+        }
+    };
+
+    let Some(remote) = remote else {
+        tracing::debug!("[wire] 目标 {dst} 不在映射里");
+        return match unreachable_reply(packet, dst) {
+            Some(reply) => Step::Unreachable(reply),
+            None => Step::Idle,
+        };
+    };
+
+    // 单个包发送失败只丢这个包：漫游瞬间的 ENETUNREACH 不该让隧道退出
+    match peer.send_or_hold(&remote, packet).await {
+        Ok(true) => return Step::Idle,
+        Ok(false) => {}
+        Err(e) => {
+            tracing::debug!("[wire] 发送失败：{e:#}");
+            return Step::Idle;
+        }
+    }
+
+    if endpoints.is_empty() {
+        tracing::debug!("[wire] 对端 {} 还没有候选地址", hex::encode(&remote[..8]));
+        return match unreachable_reply(packet, dst) {
+            Some(reply) => Step::Unreachable(reply),
+            None => Step::Idle,
+        };
+    }
+
+    // 包已经进了持有队列；记下第一条，握手预算到期还没成，就回 ICMP
+    waiting
+        .entry(dst)
+        .or_insert_with(|| (packet.to_vec(), remote, Instant::now()));
+    Step::Handshake(remote, endpoints)
+}
+
+/// 握手预算到点、仍然没有会话的：回 ICMP「主机不可达」并清掉。
+///
+/// 握手成功了就只清记录——应用已经在收数据，不该再收到一条不可达。
+async fn expire_waiting(
+    peer: &WirePeer,
+    to_tun: &Option<tokio::sync::mpsc::Sender<Bytes>>,
+    waiting: &mut FxHashMap<Ipv4Addr, (Vec<u8>, [u8; 32], Instant)>,
+) {
+    if waiting.is_empty() {
+        return;
+    }
+    let due: Vec<Ipv4Addr> = waiting
+        .iter()
+        .filter(|(_, (_, _, at))| at.elapsed() >= HANDSHAKE_BUDGET)
+        .map(|(dst, _)| *dst)
+        .collect();
+    for dst in due {
+        let Some((packet, remote, _)) = waiting.get(&dst).cloned() else {
+            continue;
+        };
+        if peer.has_session(&remote).await {
+            waiting.remove(&dst);
+            continue;
+        }
+        waiting.remove(&dst);
+        if let Some(reply) = unreachable_reply(&packet, dst) {
+            if let Some(tx) = to_tun {
+                let _ = tx.send(reply).await;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

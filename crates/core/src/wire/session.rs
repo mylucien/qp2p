@@ -26,8 +26,12 @@ pub const KEEPALIVE_AFTER: Duration = Duration::from_secs(1);
 const KEEPALIVE_JITTER_MS: u64 = 600;
 /// 发了包、却这么久没收到任何合法包 → 判定可疑，丢掉会话让下个包重新握手。
 ///
-/// 必须明显大于 [`KEEPALIVE_AFTER`]，否则正常单向流量会被自己抖成重握手。
-pub const SUSPECT_AFTER: Duration = Duration::from_millis(1500);
+/// 必须大于「保活上限 + 一个 RTT」：对端收到数据后最迟在
+/// `KEEPALIVE_AFTER + KEEPALIVE_JITTER_MS`（1.6 秒）才回空包，再算上往返，
+/// 高 RTT 链路（4G 常见 200~400 ms）在 1.5 秒阈值下必然被误杀。
+/// 3 秒覆盖到 RTT 1.4 秒，仍远小于 TCP 重传超时。**待 netem 实测后再按
+/// srtt 自适应**（我们的数据面没有 ack，拿不到 srtt，只能先保守固定）。
+pub const SUSPECT_AFTER: Duration = Duration::from_secs(3);
 
 /// 到点就该重协商，避免同一把密钥用太久。
 pub const REKEY_AFTER: Duration = Duration::from_secs(120);
@@ -118,13 +122,16 @@ impl Session {
 
     /// 解密一个内层包。`counter` 由报文头给出，会先过重放窗口。
     pub fn open(&mut self, counter: u64, ciphertext: &[u8], out: &mut [u8]) -> Result<usize> {
-        if !self.replay.check_and_update(counter) {
-            anyhow::bail!("重放包（counter={counter}）");
-        }
+        // **先解密、再记账**。反过来的话，任何能发出「receiver_index + 大 counter」
+        // 的伪造包都能把窗口推到高位并清空位图，之后所有正常包都被判成重放——
+        // 链路上一看得到索引的人就能把这条会话打瘫。
         let n = self
             .transport
             .read_message(counter, ciphertext, out)
             .context("会话解密失败（报文被改或密钥已换）")?;
+        if !self.replay.check_and_update(counter) {
+            anyhow::bail!("重放包（counter={counter}）");
+        }
         self.received = self.received.saturating_add(1);
         self.last_active = Instant::now();
         self.last_recv = Instant::now();
@@ -196,6 +203,12 @@ impl SessionTable {
             }
         }
         self.by_index.insert(index, session);
+    }
+
+    /// 这个对端现在有没有**还能发包**的会话。`None` = 没有会话。
+    pub fn usable(&self, remote: &[u8; 32]) -> Option<bool> {
+        let index = *self.by_remote.get(remote)?;
+        self.by_index.get(&index).map(|s| !s.expired_for_send())
     }
 
     /// 表里有没有这个对端（按静态公钥认）的会话。

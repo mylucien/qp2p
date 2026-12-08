@@ -1153,7 +1153,7 @@ async fn cmd_up_v2(args: &[String]) -> Result<()> {
     };
     let mtu: u16 = match flags.get("mtu") {
         Some(raw) => raw.parse().context("--mtu 不是数字")?,
-        None => config.mtu.unwrap_or(1400),
+        None => config.mtu.unwrap_or(1380),
     };
     let dev = flags
         .get("dev")
@@ -1307,6 +1307,14 @@ async fn cmd_up_v2(args: &[String]) -> Result<()> {
 
     // 目录与映射：会话循环写，pump 每个包读
     let dir: SharedDirectory = std::sync::Arc::new(std::sync::RwLock::new(Directory::new()));
+    // 内层源地址校验：同一个网络里谁都能构造内层包，不校验等于允许冒用别人的 IP
+    {
+        let dir = dir.clone();
+        wire.set_ip_resolver(std::sync::Arc::new(move |key: [u8; 32]| {
+            let guard = dir.read().unwrap_or_else(|e| e.into_inner());
+            guard.ip_of(&key)
+        }));
+    }
     let shared_routes: SharedRoutes =
         std::sync::Arc::new(std::sync::RwLock::new(PumpRoutes::new()));
 
@@ -1328,25 +1336,50 @@ async fn cmd_up_v2(args: &[String]) -> Result<()> {
         None
     };
 
+    // 0 = 保持在线（从不断开），与 GUI 文案、README 一致；
+    // 以前的 filter(|s| *s > 0) 会把它悄悄改成 120 秒。
     let idle = std::time::Duration::from_secs(
         flags
             .get("idle")
             .and_then(|v| v.parse::<u64>().ok())
             .or(config.idle)
-            .filter(|secs| *secs > 0)
             .unwrap_or(120),
     );
 
-    // pump 必须先起来：它拉起收包任务，会话循环里的周期 STUN 才有响应可读
-    let mut pump_task = link.map(|link| {
+    // pump 必须**永远**起来：收包循环就在它里面。没有 TUN 的时候也要跑，
+    // 否则连 STUN 响应和握手都收不到，"只打洞"模式会变成什么都收不到。
+    let notice = {
+        let dir = dir.clone();
+        Some(
+            std::sync::Arc::new(move |remote: [u8; 32], _ep: std::net::SocketAddr| {
+                let (name, ip) = {
+                    let guard = dir.read().unwrap_or_else(|e| e.into_inner());
+                    match guard.ip_of(&remote) {
+                        Some(ip) => (
+                            guard
+                                .get(&ip)
+                                .map(|e| e.name.clone())
+                                .filter(|n| !n.is_empty())
+                                .unwrap_or_else(|| "未知节点".to_string()),
+                            ip.to_string(),
+                        ),
+                        None => ("未知节点".to_string(), "—".to_string()),
+                    }
+                };
+                // 这一行的格式是 GUI 解析的契约（crates/cli/src/gui.rs::parse_line）
+                println!("✓ 直连已建立：{name} ({ip})");
+            }) as qp2p_core::wire::pump::LinkNotice,
+        )
+    };
+    let mut pump_task = {
         let wire = wire.clone();
         let routes = shared_routes.clone();
-        tokio::spawn(async move {
-            if let Err(e) = pump::run(wire, link, routes, idle).await {
+        Some(tokio::spawn(async move {
+            if let Err(e) = pump::run(wire, link, routes, idle, notice).await {
                 tracing::warn!("[pump] 退出：{e:#}");
             }
-        })
-    });
+        }))
+    };
 
     let ws_mode = {
         let choice = flags
@@ -1895,7 +1928,7 @@ async fn cmd_wire(args: &[String]) -> Result<()> {
     println!("已就绪：现在可以 ping 对端的虚拟地址了（Ctrl+C 退出）");
 
     let routes: pump::SharedRoutes = std::sync::Arc::new(std::sync::RwLock::new(table));
-    pump::run(peer, link, routes, idle).await
+    pump::run(peer, Some(link), routes, idle, None).await
 }
 
 async fn cmd_punch(args: &[String]) -> Result<()> {
