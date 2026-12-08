@@ -112,6 +112,115 @@ pub fn ipv4_dst(packet: &[u8]) -> Option<Ipv4Addr> {
     ))
 }
 
+/// 跑起来，直到 TUN 关闭或对端收包循环出错。
+///
+/// `link` 为 `None` 表示没有虚拟网卡（`--punch-only` 或 TUN 建失败）：这时仍然
+/// 要跑——收包循环就在这个函数里，没有它连 STUN 响应和握手都收不到。
+///
+/// 这条循环是数据面里**唯一**不能因为一次发送失败就退出的地方：漫游瞬间的
+/// `ENETUNREACH` / `EMSGSIZE` 只该丢这一个包，不该让整条隧道静默死掉。
+pub async fn run(
+    peer: Arc<WirePeer>,
+    link: Option<crate::route::TunLink>,
+    routes: SharedRoutes,
+    idle: Duration,
+    notice: Option<LinkNotice>,
+) -> Result<()> {
+    let to_tun = link.as_ref().map(|l| l.to_tun.clone());
+    let mut from_tun = link.map(|l| l.from_tun);
+
+    // 收：UDP → 解密 → 写回 TUN（没有 TUN 时只维护会话与保活）。
+    // 克隆一份给收包任务：主循环自己还要用 `to_tun` 回 ICMP。
+    let recv_tun = to_tun.clone();
+    let recv_peer = peer.clone();
+    let recv_task = tokio::spawn(async move {
+        let mut pkt = vec![0u8; MAX_PACKET];
+        let mut out = vec![0u8; MAX_PACKET];
+        loop {
+            match recv_peer.recv(&mut pkt, &mut out).await {
+                Ok(Incoming::Data { len, .. }) => {
+                    // 空内层包是对端的保活（单向流量时补的），不写进 TUN
+                    if len == 0 {
+                        continue;
+                    }
+                    if let Some(tx) = &recv_tun {
+                        if tx.send(Bytes::copy_from_slice(&out[..len])).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                Ok(Incoming::Handshake { remote, endpoint }) => {
+                    tracing::info!(
+                        "[wire] 握手完成：{} @ {endpoint}",
+                        hex::encode(&remote[..8])
+                    );
+                    if let Some(cb) = &notice {
+                        cb(remote, endpoint);
+                    }
+                }
+                Ok(Incoming::Ignored(reason)) => {
+                    tracing::trace!("[wire] 丢弃：{reason}");
+                }
+                Err(e) => {
+                    tracing::warn!("[wire] 收包失败：{e:#}");
+                    break;
+                }
+            }
+        }
+    });
+
+    // dst → (触发握手的那个包, 对端公钥, 发起时刻)
+    let mut waiting: FxHashMap<Ipv4Addr, (Vec<u8>, [u8; 32], Instant)> = FxHashMap::default();
+
+    let mut ticker = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        let step = match from_tun.as_mut() {
+            Some(from_tun) => {
+                tokio::select! {
+                    packet = from_tun.recv() => {
+                        let Some(packet) = packet else { break };
+                        await_step(&peer, &routes, &packet, &mut waiting).await
+                    }
+                    _ = ticker.tick() => {
+                        if let Err(e) = peer.tick(idle).await {
+                            tracing::warn!("[wire] 维护失败：{e:#}");
+                        }
+                        expire_waiting(&peer, &to_tun, &mut waiting).await;
+                        Step::Idle
+                    }
+                }
+            }
+            None => {
+                ticker.tick().await;
+                if let Err(e) = peer.tick(idle).await {
+                    tracing::warn!("[wire] 维护失败：{e:#}");
+                }
+                expire_waiting(&peer, &to_tun, &mut waiting).await;
+                Step::Idle
+            }
+        };
+
+        match step {
+            Step::Idle => {}
+            Step::Unreachable(reply) => {
+                if let Some(tx) = &to_tun {
+                    if tx.send(reply).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            Step::Handshake(remote, endpoints) => {
+                if let Err(e) = peer.ensure_connected(remote, &endpoints, CONNECT_GAP).await {
+                    tracing::debug!("[wire] 发起握手失败：{e:#}");
+                }
+            }
+        }
+    }
+
+    recv_task.abort();
+    Ok(())
+}
+
 /// 给发不出去的内层包回一个 ICMP「主机不可达」。
 ///
 /// 懒打洞下"这个对端此刻没连着"是最常见的状态，静默丢弃会让应用等到 TCP
