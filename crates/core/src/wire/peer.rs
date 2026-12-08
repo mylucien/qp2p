@@ -175,8 +175,7 @@ pub struct WirePeer {
     /// 公钥 → 虚拟地址的解析器（由外壳注入，指向对端目录）。
     ///
     /// 用它而不是让会话表存一份：目录会随信令变，两边存两份迟早不一致。
-    ip_resolver:
-        std::sync::OnceLock<Arc<dyn Fn([u8; 32]) -> Option<std::net::Ipv4Addr> + Send + Sync>>,
+    ip_resolver: std::sync::OnceLock<IpResolver>,
     /// 每个源 IP 的 init 令牌桶：mac1 的密钥由公开的接收方公钥派生，
     /// 网络里任何成员都能灌 init 烧 responder 的两次 X25519。
     init_buckets: Mutex<HashMap<IpAddr, Bucket>>,
