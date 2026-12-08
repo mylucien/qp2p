@@ -134,6 +134,22 @@ impl Session {
         true
     }
 
+    /// 只有收、没有发：该补一个空包，否则对端会把「发了没回应」当成黑洞。
+    ///
+    /// 判据是「上一次发比上一次收更早」——发完之后又收到了，就说明对端在回话，
+    /// 不需要我们保活。
+    pub fn needs_keepalive(&self, now: Instant) -> bool {
+        self.last_send <= self.last_recv && now.duration_since(self.last_recv) >= KEEPALIVE_AFTER
+    }
+
+    /// 发了数据却很久没收到任何包：链路多半是黑洞，丢掉会话让下个包重新握手。
+    ///
+    /// 阈值必须大于 [`KEEPALIVE_AFTER`]：对端收到数据后会在一秒内回空包，
+    /// 正常单向流量因此永远不会触发这里。
+    pub fn suspicious(&self, now: Instant) -> bool {
+        self.sent_since_recv > 0 && now.duration_since(self.last_recv) >= SUSPECT_AFTER
+    }
+
     /// 该不该重新握手。
     pub fn needs_rekey(&self) -> bool {
         self.established.elapsed() >= REKEY_AFTER
@@ -193,22 +209,6 @@ impl SessionTable {
                 self.by_remote.remove(&s.remote_public);
             }
         }
-    }
-
-    /// 只有收、没有发：该补一个空包，否则对端会把「发了没回应」当成黑洞。
-    ///
-    /// 判据是「上一次发比上一次收更早」——发完之后又收到了，就说明对端在回话，
-    /// 不需要我们保活。
-    pub fn needs_keepalive(&self, now: Instant) -> bool {
-        self.last_send <= self.last_recv && now.duration_since(self.last_recv) >= KEEPALIVE_AFTER
-    }
-
-    /// 发了数据却很久没收到任何包：链路多半是黑洞，丢掉会话让下个包重新握手。
-    ///
-    /// 阈值必须大于 [`KEEPALIVE_AFTER`]：对端收到数据后会在一秒内回空包，
-    /// 正常单向流量因此永远不会触发这里。
-    pub fn suspicious(&self, now: Instant) -> bool {
-        self.sent_since_recv > 0 && now.duration_since(self.last_recv) >= SUSPECT_AFTER
     }
 
     /// 挑出需要保活 / 判定可疑的会话，并直接丢掉可疑的那些。
