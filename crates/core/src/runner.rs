@@ -288,6 +288,17 @@ impl Runner {
                         }
                         let records: Vec<PeerRecord> =
                             reply.peers.iter().map(peer_record).collect();
+                        // 一个能握手的都没有，几乎一定是服务端太旧（不返回 x25519）：
+                        // 这种状态在 v2 上只表现为「目录是空的、ping 谁都不通」，很难猜
+                        if !records.is_empty() && records.iter().all(|r| r.pubkey.is_none()) {
+                            tracing::warn!(
+                                "[runner] 对端都没有 X25519 公钥（服务端可能低于 2.8.12），v2 无法建连"
+                            );
+                            notify.say(
+                                "⚠ 对端都没上报 X25519 公钥（服务端版本低于 2.8.12？），数据面 v2 建不了连",
+                            );
+                            notify.say("  临时办法：加 --dataplane v1 走旧的 QUIC 路径。");
+                        }
                         let mut guard = dir.write().unwrap_or_else(|e| e.into_inner());
                         guard.replace_all(&records);
                         sync_routes(&guard, &routes);
