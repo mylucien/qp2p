@@ -110,6 +110,9 @@ pub enum Incoming {
     Ignored(&'static str),
 }
 
+/// 「公钥 → 虚拟地址」的解析器，由外壳注入（指向对端目录）。
+pub type IpResolver = Arc<dyn Fn([u8; 32]) -> Option<std::net::Ipv4Addr> + Send + Sync>;
+
 /// 极简令牌桶：容量 20、每秒补 10。
 struct Bucket {
     tokens: f32,
@@ -362,10 +365,7 @@ impl WirePeer {
     }
 
     /// 注入「公钥 → 虚拟地址」的解析器（启动时调用一次）。
-    pub fn set_ip_resolver(
-        &self,
-        f: Arc<dyn Fn([u8; 32]) -> Option<std::net::Ipv4Addr> + Send + Sync>,
-    ) {
+    pub fn set_ip_resolver(&self, f: IpResolver) {
         let _ = self.ip_resolver.set(f);
     }
 
