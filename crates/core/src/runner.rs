@@ -215,7 +215,6 @@ impl Runner {
                             .say("  要信令服务升到 2.7 以上才能推送事件。在此之前只能主动连出去。");
                     }
                     ws_run = None;
-                    pending = None;
                     ws_retry_at = Some(Instant::now() + ws_retry_delay);
                     ws_retry_delay = (ws_retry_delay * 2).min(Duration::from_secs(3600));
                 }

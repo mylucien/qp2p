@@ -513,36 +513,6 @@ async fn try_upnp(local_addr: SocketAddr, timeout: Duration) -> Option<upnp::Map
 ///    所以 Android 侧改由 Kotlin 用 `NetworkInterface` 枚举后经 JNI 传进来。
 /// 2. 系统枚举（`if_addrs`），桌面与服务器用。Android 上这段整个不编译，
 ///    依赖也按 target 关掉，从链接期就断根。
-/// 数据面 v2 用的本机 IPv4 候选（只要地址，不带 `Candidate` 结构）。
-///
-/// 过滤规则与 [`host_candidates`] 一致：跳过回环、链路本地、虚拟网卡
-/// （docker / veth / vmware / hyper-v …），否则会把对端引到错误的设备上。
-pub fn local_v4_candidates(port: u16) -> Vec<SocketAddr> {
-    let mut out = Vec::new();
-    #[cfg(not(target_os = "android"))]
-    {
-        if let Ok(interfaces) = if_addrs::get_if_addrs() {
-            for iface in interfaces {
-                if iface.is_loopback() || is_virtual_interface(&iface.name) {
-                    continue;
-                }
-                if let IpAddr::V4(v4) = iface.ip() {
-                    if v4.is_link_local() || v4.is_unspecified() {
-                        continue;
-                    }
-                    out.push(SocketAddr::new(IpAddr::V4(v4), port));
-                }
-            }
-        }
-    }
-    #[cfg(target_os = "android")]
-    {
-        // 安卓的本机地址由 Kotlin 侧注入，这里给不出来
-        let _ = port;
-    }
-    out
-}
-
 fn host_candidates(
     local_addr: SocketAddr,
     requested: SocketAddr,
@@ -595,6 +565,35 @@ fn host_candidates(
     out
 }
 
+/// 数据面 v2 用的本机 IPv4 候选（只要地址，不带 `Candidate` 结构）。
+///
+/// 过滤规则与 [`host_candidates`] 一致：跳过回环、链路本地、虚拟网卡
+/// （docker / veth / vmware / hyper-v …），否则会把对端引到错误的设备上。
+pub fn local_v4_candidates(port: u16) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    #[cfg(not(target_os = "android"))]
+    {
+        if let Ok(interfaces) = if_addrs::get_if_addrs() {
+            for iface in interfaces {
+                if iface.is_loopback() || is_virtual_interface(&iface.name) {
+                    continue;
+                }
+                if let IpAddr::V4(v4) = iface.ip() {
+                    if v4.is_link_local() || v4.is_unspecified() {
+                        continue;
+                    }
+                    out.push(SocketAddr::new(IpAddr::V4(v4), port));
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
+        // 安卓的本机地址由 Kotlin 侧注入，这里给不出来
+        let _ = port;
+    }
+    out
+}
 #[cfg(not(target_os = "android"))]
 fn is_virtual_interface(name: &str) -> bool {
     const VIRTUAL: [&str; 10] = [
