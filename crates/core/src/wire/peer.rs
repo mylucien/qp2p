@@ -546,7 +546,7 @@ impl WirePeer {
             }
         };
         let remote = session.remote_public;
-        let expected = self.ip_resolver.get().and_then(|f| f(&remote));
+        let expected = self.ip_resolver.get().and_then(|f| f(remote));
         // 内层源地址必须是这个对端的虚拟地址：同一个网络里谁都能构造内层包，
         // 不校验就等于允许成员之间互相冒用 IP
         if let Some(want) = expected {

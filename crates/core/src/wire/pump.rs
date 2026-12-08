@@ -195,6 +195,9 @@ pub async fn run(
     let mut from_tun = link.map(|l| l.from_tun);
 
     // 收：UDP → 解密 → 写回 TUN（没有 TUN 时就只维护会话与保活）
+    //
+    // 克隆一份给收包任务：主循环自己还要用 `to_tun` 回 ICMP。
+    let recv_tun = to_tun.clone();
     let recv_peer = peer.clone();
     let recv_task = tokio::spawn(async move {
         let mut pkt = vec![0u8; MAX_PACKET];
@@ -206,7 +209,7 @@ pub async fn run(
                     if len == 0 {
                         continue;
                     }
-                    if let Some(tx) = &to_tun {
+                    if let Some(tx) = &recv_tun {
                         if tx.send(Bytes::copy_from_slice(&out[..len])).await.is_err() {
                             break;
                         }
