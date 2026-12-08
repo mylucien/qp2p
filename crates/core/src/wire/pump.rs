@@ -51,6 +51,16 @@ impl PumpRoutes {
         self.endpoints.get(remote)
     }
 
+    /// 候选按「v6 优先」排一下。
+    ///
+    /// 两个都在同一运营商 v6 网络里的节点，v6 直连能完全绕开 NAT；
+    /// 即使不绕，v6 路由通常也更短。握手是并行发给所有候选的，
+    /// 这里的顺序只决定「谁的探针先出去」——先后几十毫秒，但先到的那个
+    /// 决定了建成的是哪条路径。
+    pub fn prefer_v6(addr: &mut Vec<SocketAddr>) {
+        addr.sort_by_key(|a| !a.is_ipv6());
+    }
+
     /// 清空整张表（信令给了新快照时重建）。
     pub fn clear(&mut self) {
         self.virt_to_remote.clear();

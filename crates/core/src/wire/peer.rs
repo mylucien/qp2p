@@ -218,8 +218,16 @@ impl WirePeer {
                 started: Instant::now(),
             },
         );
-        for ep in endpoints {
-            self.send_to(&pkt, *ep).await?;
+        // v6 先发：同一运营商 v6 网络里的两个节点能完全绕开 NAT，
+        // 探针先后只差几十毫秒，但先到的那条决定最终建成哪条路径。
+        let mut order: Vec<SocketAddr> = endpoints.to_vec();
+        super::pump::PumpRoutes::prefer_v6(&mut order);
+        for ep in order {
+            // 单个候选发失败不该中止整轮（比如本机没有 v6 时会 ENETUNREACH），
+            // 否则剩下能用的 v4 候选一个都发不出去
+            if let Err(e) = self.send_to(&pkt, ep).await {
+                tracing::debug!("[wire] 探针发不到 {ep}：{e:#}");
+            }
         }
         Ok(())
     }

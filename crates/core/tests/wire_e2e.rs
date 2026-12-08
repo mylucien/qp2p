@@ -239,3 +239,49 @@ async fn stun_probe_reports_mapping_on_the_same_socket() {
         "198.51.100.7:40000".parse::<SocketAddr>().unwrap()
     );
 }
+
+/// 黑洞检测：发了数据、对端一直不回，就到点摘掉会话（下个包重新握手）。
+#[tokio::test]
+async fn silent_peer_is_dropped_then_rehandshakes() {
+    let a = WirePeer::bind(
+        config(StaticKeys::generate()),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let b = WirePeer::bind(
+        config(StaticKeys::generate()),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let b_pub = b.public_key();
+
+    // 先把握手做成
+    a.connect(b_pub, &[b.local_addr]).await.unwrap();
+    let mut pkt = vec![0u8; 2048];
+    let mut out = vec![0u8; 2048];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "握手没在 2 秒内完成"
+        );
+        if let Ok(Incoming::Handshake { .. }) = b.recv(&mut pkt, &mut out).await {
+            break;
+        }
+    }
+    assert!(b.has_session(&a.public_key()).await);
+
+    // A 发数据，B 收下但**不回**（模拟黑洞的接收侧没了）
+    assert!(a.send(&b_pub, b"hello").await.unwrap());
+    match b.recv(&mut pkt, &mut out).await {
+        Ok(Incoming::Data { len, .. }) => assert_eq!(&out[..len], b"hello"),
+        other => panic!("B 没收到数据：{}", describe(&other)),
+    }
+
+    // 1.5 秒后 A 应当判定这条会话可疑，tick 里把它摘掉
+    tokio::time::sleep(Duration::from_millis(1700)).await;
+    a.tick(Duration::from_secs(120)).await.unwrap();
+    assert_eq!(a.session_count().await, 0, "发了没回应就该摘掉会话");
+}
