@@ -146,7 +146,7 @@ pub enum WsMode {
 
 impl WsMode {
     /// 这个节点要不要起长连接。只有唯一的例外是旧配置写了 `poll`。
-    fn wants_ws(self) -> bool {
+    pub(crate) fn wants_ws(self) -> bool {
         !matches!(self, WsMode::Never)
     }
 }
@@ -2152,6 +2152,7 @@ mod tests {
             virtual_ip: String::new(),
             nat_type: "cone".to_string(),
             tls_fp: String::new(),
+            x25519: String::new(),
             candidates: Vec::new(),
             last_seen: 0,
             online,

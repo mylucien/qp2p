@@ -256,7 +256,7 @@ impl Runner {
             if force_register || last_register.elapsed() >= gap {
                 let candidates = candidates_of(&wire, public);
                 let binding = {
-                    let msg = binding_message(&node_id.to_string(), my_key);
+                    let msg = binding_message(&node_id.to_string(), &my_key);
                     hex::encode(identity.sign(&msg))
                 };
                 last_register = Instant::now();

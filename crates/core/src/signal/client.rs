@@ -926,6 +926,7 @@ mod tests {
             virtual_ip: "10.64.1.2".into(),
             nat_type: String::new(),
             tls_fp: String::new(),
+            x25519: String::new(),
             candidates: vec!["203.0.113.7:51820".into(), "bogus".into()],
             last_seen: 0,
             online: true,
