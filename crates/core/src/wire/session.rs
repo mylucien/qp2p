@@ -400,8 +400,10 @@ mod tests {
         assert!(!receiver.needs_keepalive(t0));
         assert!(receiver.needs_keepalive(t0 + Duration::from_secs(2)));
 
-        // 发方向：把时间推过可疑阈值
-        assert!(sender.suspicious(t0 + Duration::from_secs(2)));
+        // 发方向：2 秒还不该怀疑（高 RTT 链路上对端可能还没回）
+        assert!(!sender.suspicious(t0 + Duration::from_secs(2)));
+        // 过了 3 秒阈值才算黑洞
+        assert!(sender.suspicious(t0 + Duration::from_secs(4)));
     }
 
     #[test]
