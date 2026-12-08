@@ -57,18 +57,19 @@ fn bind_pair(bind: SocketAddr) -> Result<(UdpSocket, Option<UdpSocket>)> {
     }
 
     use socket2::{Domain, Protocol, Socket, Type};
-    let v6 = (|| -> Result<UdpSocket> {
-        let s = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
-        s.set_only_v6(true)?;
-        s.set_nonblocking(true)?;
-        s.bind(
-            &SocketAddr::new(
-                std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
-                local.port(),
-            )
-            .into(),
-        )?;
-        UdpSocket::from_std(s.into())
+    let v6: Result<UdpSocket> = (|| {
+        let s = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))
+            .context("创建 IPv6 socket 失败")?;
+        s.set_only_v6(true).context("设置 IPV6_V6ONLY 失败")?;
+        s.set_nonblocking(true).context("设置非阻塞失败")?;
+        let addr = SocketAddr::new(
+            std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+            local.port(),
+        );
+        s.bind(&addr.into())
+            .with_context(|| format!("绑定 IPv6 {addr} 失败"))?;
+        let std_sock: std::net::UdpSocket = s.into();
+        UdpSocket::from_std(std_sock).context("把 IPv6 socket 注册到 tokio 失败")
     })();
     match v6 {
         Ok(s) => Ok((sock, Some(s))),
@@ -399,14 +400,18 @@ impl WirePeer {
     }
 
     pub async fn recv(&self, pkt: &mut [u8], out: &mut [u8]) -> Result<Incoming> {
-        let (n, src) = match &self.sock6 {
-            Some(s6) => {
-                tokio::select! {
-                    r = self.sock.recv_from(pkt) => r,
-                    r = s6.recv_from(pkt) => r,
-                }
-            }
-            None => self.sock.recv_from(pkt).await,
+        // 两个 socket 共用一条读路径：先用 readable() 判断哪个有包，再去读。
+        // 不能直接 select!(recv_from(pkt), s6.recv_from(pkt))——那是两份 &mut pkt。
+        let from_v6 = match &self.sock6 {
+            Some(s6) => tokio::select! {
+                _ = self.sock.readable() => false,
+                _ = s6.readable() => true,
+            },
+            None => false,
+        };
+        let (n, src) = match (&self.sock6, from_v6) {
+            (Some(s6), true) => s6.recv_from(pkt).await,
+            _ => self.sock.recv_from(pkt).await,
         }
         .context("UDP 收包失败")?;
         let buf = pkt[..n].to_vec();
