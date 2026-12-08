@@ -1403,6 +1403,7 @@ async fn cmd_up_quic(args: &[String]) -> Result<()> {
              --mtu <n>         虚拟网卡 MTU，默认 1400\n  \
              --route <网段>    额外让某个网段走隧道，可重复\n  \
              --transport <方式> ws（事件由服务端推送，唯一方式）/ auto（默认，等同 ws）\n  \
+             --dataplane <版本> v2（默认，UDP+Noise，来包才建连）/ v1（旧 QUIC，对比测试用）\n  \
              --save            把这次给的 --name/--mtu/--dev/--route/--bind/--stun 存进配置\n  \
              --data-dir <dir>  身份目录，默认 ~/.qp2p\n\n             没给的选项会沿用 qp2p config 里保存的值。\n"
         );

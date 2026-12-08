@@ -261,8 +261,8 @@
 | **M0** | 分支 + 本设计稿 + `PROTOCOL_VERSION = 2` 常量、模块骨架（空实现，不接线） | `cargo check` 绿；旧行为不变 |
 | **M1** ✅ | 新数据面骨架：UDP socket + Noise 握手 + 单会话 + TUN 转发 + `qp2p wire` 调试命令，**LAN 直连（无信令）** | 已真机验收，见 §8.1 |
 | **M2** ✅ | 信令面 WS-only：删轮询与三档、新消息集、候选进 attachment、在线状态随 `registered`/`connect_ok` 返回 | 服务端：候选进 attachment、`update`/`punch_info`、`connect` 当场返回 `online` 且去掉 `tls_fp`、稳态注册不写库。客户端：三档轮询与 `SignalClient::events` 已删，长连接是唯一事件源，断了只提示「只能主动连、对端唤不醒」。真机冒烟 150/150，节流探针确认 DO 跑新代码 |
-| **M3** 🚧 | 懒打洞：删主动拨号、持有队列、按需 STUN、ICMP 不可达 | 已完成：`SharedRoutes` 可热更新、发不出去回 ICMP 主机不可达、`wire::dir` 对端目录（虚拟地址 ↔ 公钥/候选）。**待做**：把 `WirePeer` 接进会话替换 quinn `Engine`/`MeshLinks`（`dial_round`/`answer_punch`/`on_connected`/`renew` 一起删），STUN 必须在**隧道同一个 socket** 上做（不同端口学到的映射不能用） |
-| **M4** | 存活检测重写（四态表）+ 删除 quinn 统计依赖 | netem 注入验证阈值 |
+| **M3** ✅ | 懒打洞：删主动拨号、持有队列、按需 STUN、ICMP 不可达 | `core::runner` 接管 v2 会话：建连只由 TUN 来包触发，`punch_request` 不产生任何动作；`qp2p up` 默认走 v2（`--dataplane v1` 回旧 QUIC 路径做对比）；STUN 跑在隧道同一个 socket 上 |
+| **M4** ✅ | 存活检测重写（四态表）+ 删除 quinn 统计依赖 | 单向流量由收方补空包（1 秒），发方 1.5 秒没收到任何合法包就摘会话、下个包重新握手；空闲按 `--idle` 直接丢（不检测不保活）。阈值关系见 `KEEPALIVE_AFTER` / `SUSPECT_AFTER`，仍需 netem 实测校准 |
 | **M5** | IPv6 双栈 + 竞速 + `v6_open` | 双栈与纯 v4 网络都能自洽 |
 | **M6** | 指纹与混淆（默认关） | 抓包看不到固定魔数/定长 |
 | **M7** | 三端打包、部署器、发版（v0.2.0） | 10 个附件、两端同时升级的说明 |
