@@ -1,7 +1,7 @@
 # qp2p
 
 私有打洞组网：节点向 Cloudflare Worker 上报连通信息，Worker 只做撮合，
-节点之间 QUIC 直连后互访。**业务流量不经过服务器**。
+节点之间直连后互访（v0.2 起数据面是 UDP + Noise）。**业务流量不经过服务器**。
 
 没有公网 IP 也能用，不需要端口映射，也不需要一台公网中转机。
 
@@ -138,7 +138,7 @@ curl https://p2p.example.com/v1/health     # 匿名只回 {"ok":true}
 ## 架构
 
 ```
-crates/core     协议核心：STUN、打洞、QUIC、TUN、身份（无前端依赖）
+crates/core     协议核心：STUN、Noise 握手（v2）/ QUIC（v1）、TUN、身份（无前端依赖）
 crates/cli      命令行 + Windows 原生图形界面
 crates/android  VpnService 外壳（JNI）
 crates/deploy   信令部署器：Cloudflare API、迁移链、冒烟
@@ -146,9 +146,11 @@ signal/         单文件 Worker + D1（控制面）+ 每网络一个 Durable Ob
 ```
 
 - **信令面**：登记候选地址、撮合打洞、维持在线状态；不转发业务流量
-- **数据面**：STUN 探测 → 服务端撮合 → QUIC 直连，端到端加密
+- **数据面**：v2 = UDP + Noise（懒打洞，来包才建连）；v1 = QUIC 直连。
+  两者不能互通，`--dataplane v1` 可切回老路径
 - **身份**：Ed25519，`node_id` 由公钥派生，虚拟地址由身份派生；重启不变
-- **认证**：每条直连建立后双方交换签名，签名绑定这条 TLS 会话，复放/反射/冒充都会失败
+- **认证**：v1 每条直连交换签名并绑定 TLS 会话；v2 用 X25519 静态公钥 +
+  Ed25519 绑定签名（客户端自己验），mac1 门控让无密钥方零回应
 
 
 ## 命令

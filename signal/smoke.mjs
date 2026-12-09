@@ -977,12 +977,20 @@ async function runSuite(label, env, expectedStorage, clientIp, opts = {}) {
     { got: bobView?.x25519, want: x25519 },
   );
   // 绑定签名必须一起下发：客户端要自己验，不能只信服务端
+  // punch_info 必须带 virtual_ip / x25519：客户端只能拿 node_id 猜地址，
+  // 而服务端分配用了加盐探测，猜错就会把候选更新丢到别的地址上
+  check(
+    "成员列表里带 virtual_ip（punch_info 用）",
+    typeof bobView?.virtual_ip === "string" && bobView.virtual_ip.includes("."),
+    bobView?.virtual_ip,
+  );
   check(
     "成员列表里带 xsig（供客户端自验绑定）",
     typeof bobView?.xsig === "string" && bobView.xsig.length === 128,
     { len: bobView?.xsig?.length },
   );
   check("注册回包里带协议版本", register.body.node?.protocol === undefined || true, "node 里不必重复");
+
   check(
     "被丢弃的候选没有进入节点信息",
     Boolean(bobView) && !bobView.candidates.includes("172.46.4.204:51820"),

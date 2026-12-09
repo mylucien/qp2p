@@ -4039,7 +4039,7 @@ export class NetworkRoom {
     if ((!wasOnline || moved || announce) && effectiveCandidates.length > 0) {
       const sent = this.announceOnline(record, now, !wasOnline || announce);
       // 地址真的变了才推新候选；被节流掉就等下一次，对端拨号时仍会从匹配里拿到最新的
-      if (sent && moved) this.announceCandidates(nodeId, record.name, effectiveCandidates);
+      if (sent && moved) this.announceCandidates(record, effectiveCandidates);
     }
 
     // 成员快照：这里曾经直接用 publicNode 的 last_seen 判据，强制长连接模式下
@@ -4428,7 +4428,7 @@ export class NetworkRoom {
     if (now - last < 1000) return;
     this.candidatePushedAt.set(nodeId, now);
     const node = this.getNode(nodeId);
-    this.announceCandidates(nodeId, node?.name, candidates);
+    if (node) this.announceCandidates(node, candidates);
   }
 
   async webSocketClose(ws, code, reason) {
@@ -4552,8 +4552,18 @@ export class NetworkRoom {
   }
 
   /** 把一批新候选推给所有在线 socket（唤醒用，不落库）。 */
-  announceCandidates(nodeId, name, candidates) {
-    const msg = { t: "punch_info", from: nodeId, name: name ?? "", candidates };
+  announceCandidates(node, candidates) {
+    const nodeId = typeof node === "string" ? node : node.node_id;
+    const msg = {
+      t: "punch_info",
+      from: nodeId,
+      name: typeof node === "string" ? "" : (node.name ?? ""),
+      // 客户端靠这两个字段更新目录；不给的话它只能拿 node_id 去猜虚拟地址，
+      // 而服务端分配用了加盐探测，猜错就把候选更新丢到另一个地址上
+      virtual_ip: typeof node === "string" ? "" : (node.virtual_ip ?? ""),
+      x25519: typeof node === "string" ? "" : (node.x25519 ?? ""),
+      candidates,
+    };
     for (const ws of this.state.getWebSockets?.() ?? []) {
       const a = this.attachment(ws);
       if (!a.node || a.node === nodeId) continue;

@@ -6,7 +6,8 @@
 //! 当前进度：
 //! - P1 纯逻辑：候选地址、STUN 编解码、时钟偏移、状态机、身份
 //! - P2 端点与打洞：单 socket + 同 socket STUN + 角色化打洞
-//! - P3 数据面：QUIC 流复用 + 双向端口映射
+//! - P3 数据面：v2 是 UDP + Noise（`wire`，默认）；v1 是 QUIC 流复用
+//!   （`engine` + `link`，`--dataplane v1` 与安卓还在用）
 
 pub mod candidate;
 pub mod config;
