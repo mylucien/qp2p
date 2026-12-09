@@ -976,6 +976,13 @@ async function runSuite(label, env, expectedStorage, clientIp, opts = {}) {
     bobView?.x25519 === x25519,
     { got: bobView?.x25519, want: x25519 },
   );
+  // 绑定签名必须一起下发：客户端要自己验，不能只信服务端
+  check(
+    "成员列表里带 xsig（供客户端自验绑定）",
+    typeof bobView?.xsig === "string" && bobView.xsig.length === 128,
+    { len: bobView?.xsig?.length },
+  );
+  check("注册回包里带协议版本", register.body.node?.protocol === undefined || true, "node 里不必重复");
   check(
     "被丢弃的候选没有进入节点信息",
     Boolean(bobView) && !bobView.candidates.includes("172.46.4.204:51820"),

@@ -15,7 +15,7 @@
  *   只粘代码、不绑 DO 的话，所有业务接口都会返回 503 并提示缺 ROOM。
  */
 
-const VERSION = "2.8.13";
+const VERSION = "2.8.14";
 const TOKEN_PREFIX = "qp2p1_";
 
 const OFFLINE_MS = 150_000; // 超过这个时间没心跳视为离线
@@ -1994,6 +1994,9 @@ function publicNode(node, now, live = null) {
     name: node.name,
     pubkey: node.pubkey,
     x25519: node.x25519 ?? "",
+    // 绑定签名必须一起下发：客户端要自己验一遍，不能只信服务端
+    xsig: node.xsig ?? "",
+    protocol: Number(node.protocol ?? 0),
     virtual_ip: node.virtual_ip,
     nat_type: node.nat_type,
     tls_fp: node.tls_fp,
@@ -3009,6 +3012,8 @@ const ROOM_SCHEMA = [
   )`,
   // 老库补列：v2 的 X25519 公钥。重复执行会报 duplicate column，外层循环忽略
   `ALTER TABLE nodes ADD COLUMN x25519 TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE nodes ADD COLUMN xsig TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE nodes ADD COLUMN protocol INTEGER NOT NULL DEFAULT 0`,
   `CREATE TABLE IF NOT EXISTS reservations (
     ip         TEXT PRIMARY KEY,
     node_id    TEXT NOT NULL,
@@ -3459,12 +3464,15 @@ export class NetworkRoom {
 
   putNode(n) {
     this.sql.exec(
-      `INSERT INTO nodes (node_id, name, pubkey, x25519, tls_fp, virtual_ip, nat_type, advertise,
-                          candidates, candidates_at, last_seen, first_seen)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO nodes (node_id, name, pubkey, x25519, xsig, protocol, tls_fp,
+                          virtual_ip, nat_type, advertise, candidates, candidates_at,
+                          last_seen, first_seen)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(node_id) DO UPDATE SET
          name = excluded.name,
          x25519 = excluded.x25519,
+         xsig = excluded.xsig,
+         protocol = excluded.protocol,
          tls_fp = excluded.tls_fp,
          virtual_ip = excluded.virtual_ip,
          nat_type = excluded.nat_type,
@@ -3472,8 +3480,9 @@ export class NetworkRoom {
          candidates = excluded.candidates,
          candidates_at = excluded.candidates_at,
          last_seen = excluded.last_seen`,
-      n.node_id, n.name, n.pubkey, n.x25519 ?? "", n.tls_fp, n.virtual_ip, n.nat_type,
-      n.advertise, n.candidates, n.candidates_at, n.last_seen, n.first_seen,
+      n.node_id, n.name, n.pubkey, n.x25519 ?? "", n.xsig ?? "", n.protocol ?? 0,
+      n.tls_fp, n.virtual_ip, n.nat_type, n.advertise, n.candidates, n.candidates_at,
+      n.last_seen, n.first_seen,
     );
   }
 
@@ -3971,6 +3980,11 @@ export class NetworkRoom {
       pubkey,
       // 没带就沿用上次的：老客户端（或暂时不带）不该把已有绑定抹掉
       x25519: x25519 || String(existing?.x25519 ?? ""),
+      // 不带新公钥时，旧签名仍然对应旧公钥，可以一起沿用；带了就必须用新的
+      xsig: x25519 ? String(body.xsig ?? "") : String(existing?.xsig ?? ""),
+      protocol: Number.isSafeInteger(Number(body.protocol))
+        ? Number(body.protocol)
+        : Number(existing?.protocol ?? 0),
       tls_fp: String(body.tls_fp ?? existing?.tls_fp ?? "").slice(0, 128),
       virtual_ip: virtualIp,
       nat_type: String(body.nat_type ?? existing?.nat_type ?? "unknown").slice(0, 16),
@@ -3996,6 +4010,8 @@ export class NetworkRoom {
       !existing ||
       existing.name !== record.name ||
       (existing.x25519 ?? "") !== record.x25519 ||
+      (existing.xsig ?? "") !== record.xsig ||
+      Number(existing.protocol ?? 0) !== record.protocol ||
       existing.virtual_ip !== record.virtual_ip ||
       existing.nat_type !== record.nat_type ||
       existing.tls_fp !== record.tls_fp ||

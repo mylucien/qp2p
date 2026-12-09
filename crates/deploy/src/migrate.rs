@@ -57,6 +57,11 @@ pub const CHAIN: &[Step] = &[
         tag: "v7",
         new_sqlite_classes: &[],
     },
+    // v8：nodes 表加 xsig / protocol 列，DO 内注册与 publicNode 也改了。
+    Step {
+        tag: "v8",
+        new_sqlite_classes: &[],
+    },
 ];
 
 /// 链条上最新的标签。

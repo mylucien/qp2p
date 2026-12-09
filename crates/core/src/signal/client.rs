@@ -121,11 +121,21 @@ pub struct PeerInfo {
     pub virtual_ip: String,
     #[serde(default)]
     pub nat_type: String,
+    /// 对端的 Ed25519 身份公钥（hex 64）。用来验 X25519 的绑定签名。
+    #[serde(default)]
+    pub pubkey: String,
     #[serde(default)]
     pub tls_fp: String,
     /// 数据面 v2 的 X25519 静态公钥（hex）。空 = 对端没有 v2 数据面。
     #[serde(default)]
     pub x25519: String,
+    /// 上面那把公钥的 Ed25519 绑定签名。客户端必须自己验：
+    /// 只信服务端的话，被攻破或恶意的服务端仍能塞给你一个假公钥做 MITM。
+    #[serde(default)]
+    pub xsig: String,
+    /// 对端声明的协议版本（0 = 老客户端没报）
+    #[serde(default)]
+    pub protocol: u16,
     #[serde(default)]
     pub candidates: Vec<String>,
     #[serde(default)]
@@ -473,6 +483,11 @@ impl SignalClient {
         if let Some(ip) = virtual_ip {
             body.insert("virtual_ip".into(), Value::String(ip.to_string()));
         }
+        // 声明协议版本：对端据此判断能不能用 v2 数据面互通
+        body.insert(
+            "protocol".into(),
+            Value::from(crate::PROTOCOL_VERSION as u64),
+        );
         // 只在需要时带：服务端据此在候选没变时也广播一次 peer_online
         if announce {
             body.insert("announce".into(), Value::Bool(true));
@@ -926,7 +941,10 @@ mod tests {
             virtual_ip: "10.64.1.2".into(),
             nat_type: String::new(),
             tls_fp: String::new(),
+            pubkey: String::new(),
             x25519: String::new(),
+            xsig: String::new(),
+            protocol: 2,
             candidates: vec!["203.0.113.7:51820".into(), "bogus".into()],
             last_seen: 0,
             online: true,

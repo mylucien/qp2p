@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::identity::Identity;
+use crate::identity::{Identity, NodeId};
 use crate::session::{start_ws, token_rejected, Notify, WsFeed};
 use crate::signal::client::{Event, PeerInfo, SignalClient};
 use crate::stun::{self, NatKind};
@@ -24,6 +24,7 @@ use crate::wire::dir::{Directory, PeerRecord, SharedDirectory};
 use crate::wire::keys::binding_message;
 use crate::wire::peer::WirePeer;
 use crate::wire::pump::SharedRoutes;
+use crate::PROTOCOL_VERSION;
 
 /// 兜底的重新注册间隔。事件是推来的，注册只是「万一漏了」的安全网。
 const REGISTER_EVERY: Duration = Duration::from_secs(7200);
@@ -106,7 +107,7 @@ impl Runner {
         // 目录初值来自注册回包。不带公钥的（老服务端 / 老对端）会被跳过：
         // 没有公钥就没法握手，留在表里只会让 pump 拿空 key 发 init。
         {
-            let records: Vec<PeerRecord> = initial.iter().map(peer_record).collect();
+            let records: Vec<PeerRecord> = initial.iter().filter_map(peer_record).collect();
             let mut guard = dir.write().unwrap_or_else(|e| e.into_inner());
             guard.replace_all(&records);
             sync_routes(&guard, &routes);
@@ -287,7 +288,7 @@ impl Runner {
                             );
                         }
                         let records: Vec<PeerRecord> =
-                            reply.peers.iter().map(peer_record).collect();
+                            reply.peers.iter().filter_map(peer_record).collect();
                         // 一个能握手的都没有，几乎一定是服务端太旧（不返回 x25519）：
                         // 这种状态在 v2 上只表现为「目录是空的、ping 谁都不通」，很难猜
                         if !records.is_empty() && records.iter().all(|r| r.pubkey.is_none()) {
@@ -489,18 +490,72 @@ fn parse_key(text: &str) -> Option<[u8; 32]> {
 }
 
 /// 注册回包里的对端 → 目录记录。
-fn peer_record(peer: &PeerInfo) -> PeerRecord {
-    PeerRecord {
+///
+/// 两件事在这里做，而不是在目录里：**验绑定**与**过滤协议版本**。
+/// 验绑定是防「恶意 / 被攻破的信令服务器」的唯一手段——它可以塞给你任意公钥，
+/// 但它伪造不出 node_id 对应私钥对绑定内容的签名。
+fn peer_record(peer: &PeerInfo) -> Option<PeerRecord> {
+    if peer.protocol != 0 && peer.protocol < PROTOCOL_VERSION {
+        tracing::info!(
+            "[runner] 跳过 {}：对端协议版本 {}，本机 {}",
+            peer.node_id,
+            peer.protocol,
+            PROTOCOL_VERSION
+        );
+        return None;
+    }
+    let pubkey = parse_key(&peer.x25519);
+    if let Some(key) = pubkey {
+        if !binding_ok(&peer.node_id, &peer.pubkey, &key, &peer.xsig) {
+            tracing::warn!(
+                "[runner] 丢弃 {}：X25519 绑定签名校验失败（信令可能被改过）",
+                peer.node_id
+            );
+            return None;
+        }
+    }
+    Some(PeerRecord {
         node_id: peer.node_id.clone(),
         name: peer.name.clone(),
-        pubkey: parse_key(&peer.x25519),
+        pubkey,
         virtual_ip: peer
             .virtual_ip
             .parse::<Ipv4Addr>()
             .unwrap_or(Ipv4Addr::UNSPECIFIED),
         candidates: peer.candidates.clone(),
         online: peer.online,
+    })
+}
+
+/// 校验「这个 node_id 确实拥有这把 X25519 公钥」。
+///
+/// `xsig` 是节点的 Ed25519 身份对 `qp2p-x25519|<node_id>|hex(pub)` 的签名。
+/// 另外顺带自查 `node_id == sha256(ed_pubkey)[..32]`——服务端注册时也查，
+/// 但这里自己查一遍，服务端被改时也能挡住。
+///
+/// 空 `xsig` 视为对端/服务端太旧，放行但记一条 warning：那种情况下 MITM
+/// 确实防不住，只能靠升级服务端（2.8.14+）。
+fn binding_ok(node_id: &str, ed_pubkey: &str, x25519: &[u8; 32], xsig: &str) -> bool {
+    if xsig.is_empty() || ed_pubkey.is_empty() {
+        tracing::debug!("[runner] {node_id} 没有绑定签名（服务端低于 2.8.14？），跳过校验");
+        return true;
     }
+    let Ok(ed) = hex::decode(ed_pubkey.trim()) else {
+        return false;
+    };
+    let Ok(ed) = <[u8; 32]>::try_from(ed) else {
+        return false;
+    };
+    if NodeId::from_pubkey(&ed).to_string() != node_id {
+        return false;
+    }
+    let Ok(sig) = hex::decode(xsig.trim()) else {
+        return false;
+    };
+    let Ok(sig) = <[u8; 64]>::try_from(sig) else {
+        return false;
+    };
+    Identity::verify(&ed, &binding_message(node_id, x25519), &sig)
 }
 
 /// 注册失败后的重试间隔：60 → 120 → 240 → 480 → 600 秒。
