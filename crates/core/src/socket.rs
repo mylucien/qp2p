@@ -565,6 +565,69 @@ fn host_candidates(
     out
 }
 
+/// 本机全局 / ULA IPv6 地址（数据面 v2 的 v6 候选）。
+///
+/// 只取 `is_global` 意义上的地址：回环、链路本地（`fe80::/10`，必须带 scope，
+/// 跨机器没意义）、以及临时地址之外的都要，但**排除 `::1` 与链路本地**。
+pub fn local_v6_candidates(port: u16) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    #[cfg(not(target_os = "android"))]
+    {
+        if let Ok(interfaces) = if_addrs::get_if_addrs() {
+            for iface in interfaces {
+                if iface.is_loopback() {
+                    continue;
+                }
+                if let IpAddr::V6(v6) = iface.ip() {
+                    // 链路本地（fe80::/10）跨机器不可用，且要带 scope id
+                    let first = v6.segments()[0];
+                    if (first & 0xffc0) == 0xfe80 {
+                        continue;
+                    }
+                    if v6.is_unspecified() || v6.is_loopback() {
+                        continue;
+                    }
+                    out.push(SocketAddr::new(IpAddr::V6(v6), port));
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = port;
+    }
+    out
+}
+
+/// 数据面 v2 用的本机 IPv4 候选（只要地址，不带 `Candidate` 结构）。
+///
+/// 过滤规则与 [`host_candidates`] 一致：跳过回环、链路本地、虚拟网卡
+/// （docker / veth / vmware / hyper-v …），否则会把对端引到错误的设备上。
+pub fn local_v4_candidates(port: u16) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    #[cfg(not(target_os = "android"))]
+    {
+        if let Ok(interfaces) = if_addrs::get_if_addrs() {
+            for iface in interfaces {
+                if iface.is_loopback() || is_virtual_interface(&iface.name) {
+                    continue;
+                }
+                if let IpAddr::V4(v4) = iface.ip() {
+                    if v4.is_link_local() || v4.is_unspecified() {
+                        continue;
+                    }
+                    out.push(SocketAddr::new(IpAddr::V4(v4), port));
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
+        // 安卓的本机地址由 Kotlin 侧注入，这里给不出来
+        let _ = port;
+    }
+    out
+}
 #[cfg(not(target_os = "android"))]
 fn is_virtual_interface(name: &str) -> bool {
     const VIRTUAL: [&str; 10] = [

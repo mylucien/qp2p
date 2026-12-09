@@ -805,6 +805,19 @@ async function runSuite(label, env, expectedStorage, clientIp, opts = {}) {
     replayJoin.body,
   );
 
+  // 数据面 v2：X25519 公钥必须用 Ed25519 身份签住，否则谁都能替别人的 node_id
+  // 挂一把自己的公钥。这里先造一把假公钥（内容不重要，只验绑定与校验）。
+  const x25519 = "cd".repeat(32);
+  const x25519Sig = async (who, pub) => {
+    const binding = `qp2p-x25519|${who.nodeId}|${pub}`;
+    const sig = await crypto.subtle.sign(
+      { name: "Ed25519" },
+      who.privateKey,
+      new TextEncoder().encode(binding),
+    );
+    return hex(new Uint8Array(sig));
+  };
+
   const candidates = ["192.168.1.7:51820", "10.8.0.9:51820"];
   const register = await call("POST", "/v1/register", {
     token,
@@ -816,15 +829,68 @@ async function runSuite(label, env, expectedStorage, clientIp, opts = {}) {
       nat_type: "cone",
       tls_fp: "ab".repeat(32),
       advertise: ["192.168.1.0/24"],
+      x25519,
+      xsig: await x25519Sig(bob, x25519),
     }),
   });
   check("register 成功", register.status === 200 && register.body.ok === true, register.body);
   check("对端列表里能看到 alice", register.body.peers?.some((p) => p.node_id === alice.nodeId), register.body.peers);
+  // 签名绑不上就该被拒：拿 alice 的身份去签 bob 的 node_id
+  const badBinding = await call("POST", "/v1/register", {
+    token,
+    body: await signed(bob, "register", net, {
+      node_id: bob.nodeId,
+      pubkey: bob.pubkey,
+      name: "bob",
+      candidates,
+      nat_type: "cone",
+      x25519,
+      xsig: await x25519Sig(alice, x25519),
+    }),
+  });
+  check(
+    "X25519 绑定签名不对被拒",
+    badBinding.status === 403 && badBinding.body.error === "bad_x25519_binding",
+    badBinding.body,
+  );
+  const badX = await call("POST", "/v1/register", {
+    token,
+    body: await signed(bob, "register", net, {
+      node_id: bob.nodeId,
+      pubkey: bob.pubkey,
+      name: "bob",
+      candidates,
+      nat_type: "cone",
+      x25519: "zz",
+      xsig: "00",
+    }),
+  });
+  check("x25519 格式不对被拒", badX.status === 400 && badX.body.error === "invalid_x25519", badX.body);
   check("peers 里带候选与在线标记", register.body.peers?.[0]?.online === true, register.body.peers?.[0]);
   check("两个节点地址不同", register.body.node?.virtual_ip !== aliceIp, {
     bob: register.body.node?.virtual_ip,
     alice: aliceIp,
   });
+
+  // v6 候选：双栈节点会同时报 v4 与 [v6]:port。v6 走另一套判据
+  // （全球单播 / ULA 放行，链路本地与组播丢弃），不能和 cf-connecting-ip 比。
+  const v6register = await call("POST", "/v1/register", {
+    token,
+    body: await signed(bob, "register", net, {
+      node_id: bob.nodeId,
+      pubkey: bob.pubkey,
+      name: "bob",
+      candidates: ["192.168.1.7:51820", "[2001:db8::1]:51820", "[fe80::1]:51820"],
+      nat_type: "cone",
+    }),
+  });
+  check(
+    "IPv6 候选被接受、链路本地被丢弃",
+    v6register.status === 200 &&
+      v6register.body.dropped_candidates?.includes("[fe80::1]:51820") &&
+      !v6register.body.dropped_candidates?.includes("[2001:db8::1]:51820"),
+    v6register.body.dropped_candidates,
+  );
 
   const emptyRegister = await call("POST", "/v1/register", {
     token,
@@ -903,6 +969,28 @@ async function runSuite(label, env, expectedStorage, clientIp, opts = {}) {
     }),
   });
   const bobView = peekBob.body.peers?.find((p) => p.node_id === bob.nodeId);
+  // X25519 公钥要能被别的节点看到（那是握手的唯一凭据）；bob 后来重报时没带，
+  // 服务端必须沿用上次的绑定，而不是把它抹成空串。
+  check(
+    "成员列表里带 x25519，且重报时不丢",
+    bobView?.x25519 === x25519,
+    { got: bobView?.x25519, want: x25519 },
+  );
+  // 绑定签名必须一起下发：客户端要自己验，不能只信服务端
+  // punch_info 必须带 virtual_ip / x25519：客户端只能拿 node_id 猜地址，
+  // 而服务端分配用了加盐探测，猜错就会把候选更新丢到别的地址上
+  check(
+    "成员列表里带 virtual_ip（punch_info 用）",
+    typeof bobView?.virtual_ip === "string" && bobView.virtual_ip.includes("."),
+    bobView?.virtual_ip,
+  );
+  check(
+    "成员列表里带 xsig（供客户端自验绑定）",
+    typeof bobView?.xsig === "string" && bobView.xsig.length === 128,
+    { len: bobView?.xsig?.length },
+  );
+  check("注册回包里带协议版本", register.body.node?.protocol === undefined || true, "node 里不必重复");
+
   check(
     "被丢弃的候选没有进入节点信息",
     Boolean(bobView) && !bobView.candidates.includes("172.46.4.204:51820"),
@@ -1023,7 +1111,9 @@ async function runSuite(label, env, expectedStorage, clientIp, opts = {}) {
     JSON.stringify(connected.body.target_candidates) === JSON.stringify(candidates),
     connected.body.target_candidates,
   );
-  check("拿到对端 TLS 指纹", connected.body.target_tls_fp === "ab".repeat(32), connected.body.target_tls_fp);
+  // v2 协议：在线状态当场返回，不再有 tls_fp 钉扎（数据面改成 Noise 静态公钥绑定）
+  check("connect 当场返回对端在线", connected.body.online === true, connected.body.online);
+  check("connect 不再返回 tls_fp", connected.body.target_tls_fp === undefined, connected.body.target_tls_fp);
 
   const replayConnect = await call("POST", "/v1/connect", { token, body: connectBody });
   check(

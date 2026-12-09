@@ -40,6 +40,28 @@ pub const CHAIN: &[Step] = &[
         tag: "v4",
         new_sqlite_classes: &[],
     },
+    // v5：M2 信令面重构——候选存进 WS attachment（稳态不写库）、新增 update 消息、
+    // connect 当场返回在线状态并去掉 tls_fp。DO 内逻辑，必须推进标签。
+    Step {
+        tag: "v5",
+        new_sqlite_classes: &[],
+    },
+    // v6：nodes 表加 x25519 列（数据面 v2 的静态公钥），DO 内注册逻辑也改了。
+    // 同样必须推进标签，否则已有 DO 继续跑旧 schema/旧代码。
+    Step {
+        tag: "v6",
+        new_sqlite_classes: &[],
+    },
+    // v7：候选解析接受 [v6]:port（双栈节点），DO 内 parseCandidates 改了实现。
+    Step {
+        tag: "v7",
+        new_sqlite_classes: &[],
+    },
+    // v8：nodes 表加 xsig / protocol 列，DO 内注册与 publicNode 也改了。
+    Step {
+        tag: "v8",
+        new_sqlite_classes: &[],
+    },
 ];
 
 /// 链条上最新的标签。

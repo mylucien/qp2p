@@ -178,6 +178,12 @@
 - **只存内存**，不落盘（除非用户显式选择保存）。
 - **psk 指纹不上报服务端**，服务端无法判断某对端是否设了口令。
 
+> **实现注意**：`IKpsk2` 的 psk 是在**第二条**消息里混入的（`-> e, es, s, ss`，
+> `<- e, ee, se, psk`）。所以 responder 用错口令也能解开第一条消息，口令不一致
+> 要到 initiator 处理第二条时才暴露。这意味着 responder 的 msg1 计算成本挡不住
+> 不知道口令的人——只能靠 **mac1**（必须先知道 responder 的 X25519 公钥）和
+> 握手限速来防 CPU 消耗。限速在 M2 与信令侧一起做。
+
 ### 4.6 socket 与 MTU
 
 - 保留 `quinn-udp` 的 socket 封装：GSO / GRO / `recvmmsg` / `sendmmsg`。
@@ -253,13 +259,30 @@
 | # | 内容 | 验收 |
 |---|---|---|
 | **M0** | 分支 + 本设计稿 + `PROTOCOL_VERSION = 2` 常量、模块骨架（空实现，不接线） | `cargo check` 绿；旧行为不变 |
-| **M1** | 新数据面骨架：UDP socket + Noise 握手 + 单会话 + TUN 转发，**LAN 直连（无信令）** | 两台 LAN 机器互 ping / iperf，MTU 1380、MSS 钳制生效 |
-| **M2** | 信令面 WS-only：删轮询与三档、新消息集、候选进 attachment、在线状态随 `registered`/`connect_ok` 返回 | 断网重连、WS 被拦场景有明确提示；服务端 SQLite 写次数显著下降 |
-| **M3** | 懒打洞：删主动拨号、持有队列、按需 STUN、ICMP 不可达 | 空闲不产生任何握手包；来包后建连；失败 <1 s 就报不可达 |
-| **M4** | 存活检测重写（四态表）+ 删除 quinn 统计依赖 | netem 注入验证阈值 |
-| **M5** | IPv6 双栈 + 竞速 + `v6_open` | 双栈与纯 v4 网络都能自洽 |
-| **M6** | 指纹与混淆（默认关） | 抓包看不到固定魔数/定长 |
-| **M7** | 三端打包、部署器、发版（v0.2.0） | 10 个附件、两端同时升级的说明 |
+| **M1** ✅ | 新数据面骨架：UDP socket + Noise 握手 + 单会话 + TUN 转发 + `qp2p wire` 调试命令，**LAN 直连（无信令）** | 已真机验收，见 §8.1 |
+| **M2** ✅ | 信令面 WS-only：删轮询与三档、新消息集、候选进 attachment、在线状态随 `registered`/`connect_ok` 返回 | 服务端：候选进 attachment、`update`/`punch_info`、`connect` 当场返回 `online` 且去掉 `tls_fp`、稳态注册不写库。客户端：三档轮询与 `SignalClient::events` 已删，长连接是唯一事件源，断了只提示「只能主动连、对端唤不醒」。真机冒烟 150/150，节流探针确认 DO 跑新代码 |
+| **M3** ✅ | 懒打洞：删主动拨号、持有队列、按需 STUN、ICMP 不可达 | `core::runner` 接管 v2 会话：建连只由 TUN 来包触发，`punch_request` 不产生任何动作；`qp2p up` 默认走 v2（`--dataplane v1` 回旧 QUIC 路径做对比）；STUN 跑在隧道同一个 socket 上 |
+| **M4** ✅ | 存活检测重写（四态表）+ 删除 quinn 统计依赖 | 单向流量由收方补空包（1 秒），发方 1.5 秒没收到任何合法包就摘会话、下个包重新握手；空闲按 `--idle` 直接丢（不检测不保活）。阈值关系见 `KEEPALIVE_AFTER` / `SUSPECT_AFTER`，仍需 netem 实测校准 |
+| **M5** 🚧 | IPv6 双栈 + 竞速 + `v6_open` | 已完成：共端口双 socket（v6 设 IPV6_V6ONLY）、按目的地址选 socket、候选报本机 v6（全球单播/ULA）、服务端接受 `[v6]:port` 并用独立判据（链路本地与组播丢弃，放大由 mac1 兜）。**未做**：v6 优先竞速（现在同时发）、`v6_open` 被动学习、纯 v6 网络免 WS |
+| **M6** 🚧 | 指纹与混淆（默认关） | 已完成：包头类型掩码、保活抖动（0~600 ms）。**未做**：握手随机填充、长度分桶、空闲假包、按时间轮换掩码、随机高位端口（默认端口仍是 51820，改动会影响既有防火墙规则，留待确认） |
+| **M7** | 三端打包、部署器、发版（v0.2.0） | 10 个附件、两端同时升级的说明。**等真机替换测试通过后再打 tag** |
+
+### 8.1 M1 实测记录（2026-12-08）
+
+两台 Nokia XG-040G-MD（PonWrt，aarch64）跑 `qp2p wire`，走 n2n 的 `10.2.2.0/24`
+互联，独立端口 51901 / 独立网段 `10.99.0.0/16` / 独立网卡 `qp2pwire0`：
+
+- 握手：两端各 1 次，5 秒内完成（首包触发懒建连）。
+- 数据：A→B 5/5 回包，avg 16.8 ms；B→A 3/3；**1300 字节大包 2/2**（MTU 1380 生效）。
+- 隧道内 `tcpdump` 确认收到的是正常 `ICMP echo request`，加解密无误。
+
+**踩到的坑（与代码无关，但上线必须处理）**：OpenWrt 的 `fw4` `input` 链是
+`policy drop`，只给生产用的 `qp2p0` 配了 zone。新网卡 `qp2pwire0` 不在任何 zone 里，
+包到了设备层（tcpdump 能看到）但被内核丢掉，表现为 ping 100% 丢包、A 收到
+`ICMP dest-unreachable`。临时 `nft insert rule inet fw4 input iifname "qp2pwire0" accept`
+之后立刻通。
+→ **M7 之前必须给新数据面做防火墙集成**（复用 `qp2p-ctl firewall` 那套，按网卡名加 zone），
+否则 OpenWrt 上装了也连不通。
 
 ---
 
