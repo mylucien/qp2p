@@ -128,6 +128,7 @@ impl Runner {
         let mut nat = NatKind::Unknown;
         let mut announce_next = false;
         let mut force_register = false;
+        let mut old_peers_notified = false;
         // select 里醒来拿到的那一条，下一轮开头必须处理（不处理等于丢事件）
         let mut pending: Option<WsFeed> = None;
 
@@ -170,14 +171,15 @@ impl Runner {
                         ws_retry_delay = WS_RETRY;
                     }
                     WsFeed::Kick(reason) => {
-                        notify.say(&format!("⚠ {reason}（本节点已被移出这个网络，无法继续）"));
+                        notify.say(&format!("⚠ {reason}（本节点已被移出这个网络）"));
+                        notify.say("  信令与隧道都会停止；重新加入请用新的令牌。");
                         return;
                     }
                     WsFeed::Fatal(message) => {
+                        // 这里 return 之后 cmd_up 会 abort pump，直连也会断——
+                        // 提示必须如实说，不能写成「现有直连还能用」
                         notify.say(&format!("⚠ 加入令牌被拒绝：{message}"));
-                        notify.say(
-                            "  现有直连还能用，但新节点连不上来了。重新加入：qp2p join <新令牌>",
-                        );
+                        notify.say("  信令和隧道都会停止。拿到新令牌后重新 qp2p up。");
                         return;
                     }
                     WsFeed::Superseded => {
@@ -286,6 +288,24 @@ impl Runner {
                                 reply.dropped_candidates.len(),
                                 reply.dropped_candidates.join(", ")
                             );
+                        }
+                        // 同网络里有旧协议的节点时，v2 与它们天然不通：与其让用户
+                        // 看到「成员在线但 ping 不通」，不如直接讲清楚
+                        if !old_peers_notified {
+                            let old = reply
+                                .peers
+                                .iter()
+                                .filter(|p| p.protocol != 0 && p.protocol < PROTOCOL_VERSION)
+                                .count();
+                            if old > 0 {
+                                old_peers_notified = true;
+                                notify.say(&format!(
+                                    "⚠ 网络里有 {old} 个节点还是旧协议（数据面 v1），v2 与它们不能互通",
+                                ));
+                                notify.say(
+                                    "  两端都升到 0.2.x，或都加 --dataplane v1（安卓当前仍是 v1）。",
+                                );
+                            }
                         }
                         let records: Vec<PeerRecord> =
                             reply.peers.iter().filter_map(peer_record).collect();
