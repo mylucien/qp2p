@@ -8,13 +8,15 @@
 use std::fmt;
 use std::net::Ipv4Addr;
 use std::str::FromStr;
-use tokio::sync::mpsc::{self, error::TryRecvError};
+use tokio::sync::mpsc::{self};
 
 use anyhow::{bail, Context, Result};
 use bytes::Bytes;
 
 pub mod flow;
 pub mod ip;
+#[cfg(target_os = "linux")]
+mod offload;
 
 #[cfg(target_os = "android")]
 mod tun_android;
@@ -157,6 +159,15 @@ impl TunConfig {
 pub trait TunDevice: Send + Sync + 'static {
     fn read_packet(&self, buf: &mut [u8]) -> std::io::Result<usize>;
     fn write_packet(&self, buf: &[u8]) -> std::io::Result<usize>;
+
+    /// 一次写一批。支持卸载的设备可以把同一条 TCP 流合并成大包。
+    fn write_batch(&self, packets: &[Bytes]) {
+        for p in packets {
+            if let Err(e) = self.write_packet(p) {
+                tracing::debug!("[tun] 写入失败: {e}");
+            }
+        }
+    }
 }
 
 /// 打开平台对应的虚拟网卡，并配好地址、MTU、以及到虚拟网段的直连路由。
@@ -204,13 +215,6 @@ pub fn add_route(device: &str, cidr: &Cidr) -> Result<()> {
     {
         let _ = (device, cidr);
         bail!("当前平台还不支持添加隧道路由")
-    }
-}
-
-/// 往 TUN 写一个包。失败只记日志：内核侧的问题不该让写线程退出。
-fn write_into_tun(device: &dyn TunDevice, packet: &[u8]) {
-    if let Err(e) = device.write_packet(packet) {
-        tracing::debug!("[tun] 写入失败: {e}");
     }
 }
 
@@ -275,15 +279,17 @@ pub fn spawn_io(device: Box<dyn TunDevice>, mtu: u16) -> TunLink {
         .spawn(move || {
             // 醒来后把队列里已经排好的包一次写完：每包一次阻塞唤醒太贵，
             // syscall 数量不变（TUN 一次只能写一个包），省的是 futex 唤醒。
-            'outer: while let Some(packet) = rx_in.blocking_recv() {
-                write_into_tun(writer.as_ref(), &packet);
-                loop {
+            let mut batch = Vec::with_capacity(128);
+            while let Some(packet) = rx_in.blocking_recv() {
+                batch.push(packet);
+                while batch.len() < 128 {
                     match rx_in.try_recv() {
-                        Ok(more) => write_into_tun(writer.as_ref(), &more),
-                        Err(TryRecvError::Empty) => continue 'outer,
-                        Err(TryRecvError::Disconnected) => break 'outer,
+                        Ok(more) => batch.push(more),
+                        Err(_) => break,
                     }
                 }
+                writer.write_batch(&batch);
+                batch.clear();
             }
             tracing::debug!("[tun] 写线程退出");
         })

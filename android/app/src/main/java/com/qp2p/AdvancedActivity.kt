@@ -344,7 +344,7 @@ class AdvancedActivity : Activity() {
             }
         )
 
-        body.addView(pickerRow("信令传输", transportText()))
+        body.addView(pickerRow("通行口令", pskText()))
 
         body.addView(
             TextView(this).apply {
@@ -376,11 +376,8 @@ class AdvancedActivity : Activity() {
         return if (port <= 0) "自动" else "端口 $port"
     }
 
-    private fun transportText(): String = when (prefs.getString(AppConfig.KEY_TRANSPORT, "auto")) {
-        "ws" -> "长连接"
-        "poll" -> "轮询"
-        else -> "自动"
-    }
+    private fun pskText(): String =
+        if (Secrets.get(this, AppConfig.KEY_PSK).isNotEmpty()) "已设置" else "未设置"
 
     private fun stunText(): String {
         val saved = prefs.getString(AppConfig.KEY_STUN, "").orEmpty().trim()
@@ -418,7 +415,7 @@ class AdvancedActivity : Activity() {
         when (label) {
             "MTU" -> askMtu(view)
             "监听端口" -> askPort(view)
-            "信令传输" -> askTransport(view)
+            "通行口令" -> askPsk(view)
         }
     }
 
@@ -458,17 +455,38 @@ class AdvancedActivity : Activity() {
         }
     }
 
-    private fun askTransport(view: TextView) {
-        val labels = arrayOf("自动", "长连接（ws）", "只用轮询")
-        val values = arrayOf("auto", "ws", "poll")
-        val current = prefs.getString(AppConfig.KEY_TRANSPORT, "auto")
-        val checked = values.indexOf(current).coerceAtLeast(0)
+    /**
+     * 可选通行口令：同网络两端必须一致，留空表示不用口令（只走 Noise 加密）。
+     * 口令存进 Secrets（Keystore 加密），不落明文 prefs。
+     */
+    private fun askPsk(view: TextView) {
+        val input = EditText(this).apply {
+            setText(Secrets.get(this@AdvancedActivity, AppConfig.KEY_PSK))
+            hint = "留空 = 不用口令"
+            textSize = 14f
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
         AlertDialog.Builder(this)
-            .setTitle("信令传输")
-            .setSingleChoiceItems(labels, checked) { dialog, which ->
-                prefs.edit().putString(AppConfig.KEY_TRANSPORT, values[which]).apply()
-                view.text = "${labels[which]} ▾"
-                dialog.dismiss()
+            .setTitle("通行口令（至少 8 个字符）")
+            .setView(input)
+            .setNegativeButton("取消", null)
+            .setNeutralButton("清除") { _, _ ->
+                Secrets.put(this, AppConfig.KEY_PSK, "")
+                view.text = "未设置 ▾"
+                notifyNeedReconnect()
+            }
+            .setPositiveButton("保存") { _, _ ->
+                val value = input.text.toString().trim()
+                if (value.isNotEmpty() && value.length < 8) {
+                    toast("口令至少 8 个字符")
+                    return@setPositiveButton
+                }
+                if (!Secrets.put(this, AppConfig.KEY_PSK, value)) {
+                    toast("Keystore 不可用，口令没保存下来")
+                    return@setPositiveButton
+                }
+                view.text = "${if (value.isEmpty()) "未设置" else "已设置"} ▾"
                 notifyNeedReconnect()
             }
             .show()

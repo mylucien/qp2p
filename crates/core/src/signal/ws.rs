@@ -392,6 +392,11 @@ impl WsLink {
         self.send_json(&payload).await
     }
 
+    /// 发一条上行消息（`connect` / `update`）。
+    pub async fn request(&mut self, payload: &Value) -> Result<()> {
+        self.send_json(payload).await
+    }
+
     /// 请求补发 `since` 之后的事件。
     pub async fn request_resume(&mut self, since: i64) -> Result<()> {
         let payload = serde_json::json!({ "t": "resume", "since": since });

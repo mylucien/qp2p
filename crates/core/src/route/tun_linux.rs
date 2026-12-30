@@ -3,18 +3,26 @@
 //! 需要 `CAP_NET_ADMIN`（通常就是 root）。地址、MTU、路由都用 `ip` 命令下发，
 //! 而不是自己算 netlink——这条路径可读、可复现，出错时把命令原文打出来即可定位。
 
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::os::unix::io::AsRawFd;
 use std::process::Command;
+use std::sync::Mutex;
+
+use bytes::Bytes;
 
 use anyhow::{bail, Context, Result};
 
-use super::{Cidr, TunConfig, TunDevice};
+use super::{offload, Cidr, TunConfig, TunDevice};
 
 const DEV_NET_TUN: &str = "/dev/net/tun";
 const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
 const IFF_TUN: libc::c_short = 0x0001;
 const IFF_NO_PI: libc::c_short = 0x1000;
+const IFF_VNET_HDR: libc::c_short = 0x4000;
+const TUNSETOFFLOAD: libc::c_ulong = 0x4004_54d0;
+const TUN_F_CSUM: libc::c_uint = 0x01;
+const TUN_F_TSO4: libc::c_uint = 0x02;
 const IFNAMSIZ: usize = 16;
 
 #[repr(C)]
@@ -28,6 +36,10 @@ struct IfReq {
 pub struct LinuxTun {
     file: File,
     name: String,
+    /// 读缓冲与切出来还没交出去的段（只有读线程用）
+    pending: Mutex<(Vec<u8>, VecDeque<Vec<u8>>)>,
+    /// 合并写用的缓冲
+    merged: Mutex<Vec<u8>>,
 }
 
 impl LinuxTun {
@@ -44,7 +56,7 @@ impl LinuxTun {
 
         let mut req = IfReq {
             name: [0; IFNAMSIZ],
-            flags: IFF_TUN | IFF_NO_PI,
+            flags: IFF_TUN | IFF_NO_PI | IFF_VNET_HDR,
             _pad: [0; 22],
         };
         for (dst, src) in req.name.iter_mut().zip(config.name.as_bytes()) {
@@ -60,9 +72,24 @@ impl LinuxTun {
                 .with_context(|| format!("创建 TUN 设备 {} 失败", config.name));
         }
 
+        // 失败只是没有卸载，vnet 头照样工作
+        // SAFETY: fd 有效，参数按值传
+        if unsafe {
+            libc::ioctl(
+                file.as_raw_fd(),
+                TUNSETOFFLOAD as _,
+                TUN_F_CSUM | TUN_F_TSO4,
+            )
+        } < 0
+        {
+            tracing::info!("[tun] 内核不支持 TSO 卸载，逐包收发");
+        }
+
         let tun = Self {
             file,
             name: config.name.clone(),
+            pending: Mutex::new((vec![0; 65536 + offload::HDR], VecDeque::new())),
+            merged: Mutex::new(Vec::with_capacity(65536 + offload::HDR)),
         };
         tun.configure(config)?;
         Ok(tun)
@@ -126,13 +153,40 @@ fn run_ip(args: &[&str]) -> Result<()> {
 impl TunDevice for LinuxTun {
     fn read_packet(&self, buf: &mut [u8]) -> std::io::Result<usize> {
         use std::io::Read;
-        // &File 也能读：这样读线程与写线程可以共用一个 fd，不会互相阻塞
-        (&self.file).read(buf)
+        let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let (raw, queue) = &mut *guard;
+        loop {
+            if let Some(seg) = queue.pop_front() {
+                if seg.len() > buf.len() {
+                    continue;
+                }
+                buf[..seg.len()].copy_from_slice(&seg);
+                return Ok(seg.len());
+            }
+            // &File 也能读：读线程与写线程共用一个 fd，不会互相阻塞
+            let n = (&self.file).read(raw)?;
+            offload::split(&mut raw[..n], |seg| queue.push_back(seg));
+        }
     }
 
     fn write_packet(&self, buf: &[u8]) -> std::io::Result<usize> {
         use std::io::Write;
-        (&self.file).write_all(buf)?;
+        let mut frame = self.merged.lock().unwrap_or_else(|e| e.into_inner());
+        offload::coalesce(&[buf], &mut frame);
+        (&self.file).write_all(&frame)?;
         Ok(buf.len())
+    }
+
+    fn write_batch(&self, packets: &[Bytes]) {
+        use std::io::Write;
+        let mut frame = self.merged.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rest = packets;
+        while !rest.is_empty() {
+            let used = offload::coalesce(rest, &mut frame);
+            if let Err(e) = (&self.file).write_all(&frame) {
+                tracing::debug!("[tun] 写入失败: {e}");
+            }
+            rest = &rest[used..];
+        }
     }
 }

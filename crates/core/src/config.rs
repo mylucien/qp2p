@@ -73,12 +73,9 @@ pub struct Config {
     pub routes: Vec<String>,
     #[serde(default = "default_true")]
     pub upnp: bool,
-    /// 信令传输方式：`auto`（默认，现在等同于 poll）、`ws`（长连接）、`poll`（轮询）。
-    ///
-    /// `ws` 需要服务端是绑定 Durable Object 的部署；连不上会直接报错，不会自动退回轮询
-    /// （自动降级在下一步做）。不填时保持原有轮询行为，升级不影响现有使用者。
+    /// 预共享密钥（口令经 Argon2id 派生后的 hex，不存口令本身）。同网络所有节点要一致。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signal_transport: Option<String>,
+    pub psk_key: Option<String>,
     /// Linux 的 `SO_BUSY_POLL`（微秒）；不填或 0 = 关闭。
     ///
     /// 忙轮询能把收包延迟压掉几十微秒，代价是烧 CPU。弱核设备上
@@ -253,7 +250,7 @@ impl Default for Config {
             dev: None,
             routes: Vec::new(),
             upnp: true,
-            signal_transport: None,
+            psk_key: None,
             busy_poll: None,
             window: None,
             network: None,

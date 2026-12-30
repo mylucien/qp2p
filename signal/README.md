@@ -92,10 +92,9 @@ curl -X POST https://<你的域名>/v1/admin/networks/home/rotate \
 | POST | `/v1/join` | 令牌 | 校验密钥、登记节点、领虚拟地址、拿对端列表 |
 | POST | `/v1/register` | 令牌 | 上报候选地址（至少一个） |
 | POST | `/v1/connect` | 令牌 | 撮合：返回对端候选，并给对端投一条事件 |
-| GET | `/v1/events` | 令牌 | 拉取待处理事件（`?node_id=&since=`） |
 | POST | `/v1/leave` | 令牌 | 主动下线 |
 
-令牌走 `Authorization: Bearer <token>`；`/v1/events` 这类 GET 也接受 `?token=`。
+令牌走 `Authorization: Bearer <token>`。
 
 ## 签名
 
@@ -149,7 +148,7 @@ node -e 'crypto.subtle.digest("SHA-256", Buffer.from(process.argv[1],"hex")).the
 
 ## 轮询与额度
 
-没有 WebSocket，`punch_request` 存在事件表里，节点用 `/v1/events?since=<游标>` 拉。
+事件只通过 WebSocket 推送，没有轮询接口。
 延迟靠两点兜住：`/v1/connect` 的响应直接带对端候选，发起方不必等通知；
 打洞本身是持续重发（dialer 每 150ms 一轮、连打 10s，失败退避重试）。
 

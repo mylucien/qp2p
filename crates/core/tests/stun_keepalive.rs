@@ -108,7 +108,9 @@ async fn startup_probe_classifies_cone_and_sets_srflx() {
         Fake::spawn("127.0.0.2", 1000),
     );
     let engine = engine_with(&a, &b).await;
-    assert_eq!(engine.nat_kind(), NatKind::Cone);
+    // 启动探测是尽力而为：一次丢包就会先落在 Unknown，周期探测随后才修正。
+    // 这里等一小会儿再断言——CI（尤其 Windows）上直接断言会偶发 Unknown。
+    wait_until("NAT 判成 Cone", || engine.nat_kind() == NatKind::Cone).await;
     assert_eq!(engine.srflx(), Some(expected(&engine, 1000)));
 }
 
