@@ -137,6 +137,7 @@ impl Runner {
         let mut nat = NatKind::Unknown;
         let mut announce_next = false;
         let mut force_register = false;
+        let mut dropped_notified: Vec<String> = Vec::new();
         let mut old_peers_notified = false;
         let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel::<[u8; 32]>(64);
         wire.set_waker(wake_tx);
@@ -149,7 +150,7 @@ impl Runner {
         let mut netwatch = crate::netwatch::NetWatch::start();
         let mut net_changed = false;
         let mut announce_addrs = false;
-        let mut seen_addrs = candidates_of(&wire, None, &local_addrs);
+        let mut seen_addrs = local_snapshot(&wire, &local_addrs);
         let mut next_req: i64 = 0;
         // req → 正在等 WS 应答的撮合
         let mut asked: std::collections::HashMap<i64, Asked> = Default::default();
@@ -303,12 +304,37 @@ impl Runner {
             if std::mem::take(&mut net_changed) {
                 // 一次切网会连着来好几条通知，等它们落定
                 tokio::time::sleep(Duration::from_millis(500)).await;
-                let now = candidates_of(&wire, None, &local_addrs);
-                let obs = wire.stun_probe(&stun_servers, WAKE_STUN_TIMEOUT).await;
-                let mapped = obs.iter().map(|(_, m)| *m).find(|a| a.is_ipv4());
-                if now != seen_addrs || (mapped.is_some() && mapped != public) {
+                let mut now = local_snapshot(&wire, &local_addrs);
+                if now == seen_addrs {
+                    // 本机地址集合没变：只是路由/邻居/链路层的例行通知
+                    // （DHCP 续租、路由刷新、定时网络脚本等），不是换网。
+                    // 不重置信令、不刷 STUN、不改映射——否则会出现每 10 分钟
+                    // 一次「网络有变化，已上报新地址」的误报（新田花园实测）。
+                    tracing::debug!("[runner] 链路事件但本机地址未变，忽略");
+                } else {
+                    // 接口可能还在陆续加减地址：连续两次采样一致才算落定
+                    for _ in 0..3 {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        let again = local_snapshot(&wire, &local_addrs);
+                        if again == now {
+                            break;
+                        }
+                        now = again;
+                    }
                     seen_addrs = now;
-                    public = mapped.or(public);
+                    // 真实切网：重问 STUN 拿新映射；失败就保留旧值（别把候选清空）
+                    let obs = wire.stun_probe(&stun_servers, STUN_TIMEOUT).await;
+                    if !obs.is_empty() {
+                        if obs.len() > 1 || nat == stun::classify(&[]) {
+                            nat = stun::classify(&obs);
+                        }
+                        if let Some(fresh) = stun::pick_mapping(&obs) {
+                            if public.is_some() && Some(fresh) != public {
+                                tracing::info!("[runner] 公网映射变化 {public:?} → {fresh:?}");
+                            }
+                            public = Some(fresh);
+                        }
+                    }
                     last_stun = Instant::now();
                     notify.say("网络有变化，已上报新地址");
                     // 旧长连接绑在旧地址上，多半已经半死：丢掉重建，连上后再上报和打洞
@@ -316,6 +342,7 @@ impl Runner {
                     ws_up = false;
                     ws_retry_at = None;
                     announce_addrs = true;
+                    force_register = true;
                     // 上面发出的唤醒下一轮立刻处理
                     continue;
                 }
@@ -335,12 +362,8 @@ impl Runner {
                     if obs.len() > 1 || nat == stun::classify(&[]) {
                         nat = stun::classify(&obs);
                     }
-                    let fresh = obs
-                        .iter()
-                        .map(|(_, mapped)| *mapped)
-                        .find(|a| matches!(a.ip(), std::net::IpAddr::V4(_)))
-                        .or_else(|| obs.first().map(|(_, m)| *m));
-                    if fresh != public {
+                    let fresh = stun::pick_mapping(&obs);
+                    if fresh.is_some() && fresh != public {
                         if public.is_some() {
                             tracing::info!("[runner] 公网映射变化 {public:?} → {fresh:?}");
                             // 新映射可能和旧的一模一样（端口保留型 NAT）：服务端
@@ -388,12 +411,27 @@ impl Runner {
                             tracing::info!("[runner] 登记已恢复");
                         }
                         announce_next = false;
-                        if !reply.dropped_candidates.is_empty() {
-                            tracing::warn!(
-                                "[runner] 服务端丢弃了 {} 个候选：{}（常见原因：出口 IP 与 STUN 映射不一致）",
-                                reply.dropped_candidates.len(),
-                                reply.dropped_candidates.join(", ")
-                            );
+                        if reply.dropped_candidates.is_empty() {
+                            dropped_notified.clear();
+                        } else {
+                            // 客户端已经按服务端规则过滤过；真还有被丢的（比如
+                            // 双栈下请求走 v6、服务端拿到的是 v4 映射），同一批
+                            // 地址只提示一次，别每 10 分钟注册一次就刷一行
+                            let mut dropped = reply.dropped_candidates.clone();
+                            dropped.sort();
+                            if dropped != dropped_notified {
+                                dropped_notified = dropped;
+                                tracing::warn!(
+                                    "[runner] 服务端丢弃了 {} 个候选（已忽略）：{}",
+                                    reply.dropped_candidates.len(),
+                                    reply.dropped_candidates.join(", ")
+                                );
+                            } else {
+                                tracing::debug!(
+                                    "[runner] 服务端仍丢弃 {} 个候选（与上次相同）",
+                                    reply.dropped_candidates.len()
+                                );
+                            }
                         }
                         // 同网络里有旧协议的节点时，v2 与它们天然不通：与其让用户
                         // 看到「成员在线但 ping 不通」，不如直接讲清楚
@@ -868,33 +906,23 @@ fn candidates_of(
     public: Option<SocketAddr>,
     extra: &[std::net::IpAddr],
 ) -> Vec<String> {
-    let port = wire.local_addr.port();
-    let mut out: Vec<String> = Vec::new();
-    if let Some(addr) = public {
-        out.push(addr.to_string());
+    crate::socket::v2_candidates(wire, public, extra)
+}
+
+/// 本机地址快照：候选里的本机部分（不含 STUN 公网映射）+ 系统选路的出口源地址。
+///
+/// 用来判断 netlink 的链路/路由通知是不是真的换网了：DHCP 续租、路由刷新、
+/// 定时脚本之类也会让 netlink 冒事件，但本机地址集合不变；多 WAN 切换时接口
+/// 地址可能都没变、只有默认路由变，所以把 `primary_ipv4` 也纳入快照
+/// （Android 上 `extra` 是启动时固定的，切网也靠它发现）。
+fn local_snapshot(wire: &WirePeer, extra: &[std::net::IpAddr]) -> Vec<String> {
+    let mut snap = candidates_of(wire, None, extra);
+    if let Some(ip) = crate::socket::primary_ipv4() {
+        snap.push(format!("via {ip}"));
     }
-    let local = wire.local_addr;
-    if !local.ip().is_unspecified() && !local.ip().is_loopback() {
-        out.push(local.to_string());
-    }
-    for addr in crate::socket::local_v4_candidates(port) {
-        out.push(addr.to_string());
-    }
-    for ip in extra {
-        out.push(SocketAddr::new(*ip, port).to_string());
-    }
-    // v6 只在本机真有 v6 socket 时报：报了一条自己发不出去的地址，
-    // 对端会一直往那儿打，表现为「有候选但永远连不上」
-    if wire.local_addr6.is_some() {
-        for addr in crate::socket::local_v6_candidates(port) {
-            out.push(addr.to_string());
-        }
-    }
-    // TUN 起来后本机地址里会多出虚拟地址，报出去会让对端把握手发进隧道
-    out.retain(|c| !c.parse().is_ok_and(|a| wire.in_tunnel(&a)));
-    out.sort();
-    out.dedup();
-    out
+    snap.sort();
+    snap.dedup();
+    snap
 }
 
 #[cfg(test)]

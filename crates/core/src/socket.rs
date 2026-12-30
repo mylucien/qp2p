@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
@@ -630,7 +630,7 @@ pub fn local_v4_candidates(port: u16) -> Vec<SocketAddr> {
 }
 #[cfg(not(target_os = "android"))]
 fn is_virtual_interface(name: &str) -> bool {
-    const VIRTUAL: [&str; 10] = [
+    const VIRTUAL: [&str; 11] = [
         "docker",
         "veth",
         "br-",
@@ -641,6 +641,9 @@ fn is_virtual_interface(name: &str) -> bool {
         "tailscale",
         "utun",
         "tun",
+        // 自己的虚拟网卡：上报出去等于让对端把包灌回隧道（正常情况下也会被
+        // `in_tunnel` 按网段过滤掉，这里按名字再兜一层，涵盖自定义网段）
+        "qp2p",
     ];
     let lower = name.to_ascii_lowercase();
     VIRTUAL.iter().any(|prefix| lower.contains(prefix))
@@ -654,6 +657,105 @@ pub fn primary_ipv4() -> Option<Ipv4Addr> {
         IpAddr::V4(v4) => Some(v4),
         IpAddr::V6(_) => None,
     }
+}
+
+/// 是否属于服务端放行的私网 / 共享地址段（与 Worker `isPrivateV4` 对齐）：
+/// 10/8、172.16/12、192.168/16、100.64/10（运营商级 NAT）。
+pub fn is_private_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    matches!(
+        (o[0], o[1]),
+        (10, _) | (100, 64..=127) | (172, 16..=31) | (192, 168)
+    )
+}
+
+/// 与 Worker `isDialable(ip, clientIp)` 里「不看来源」的规则对齐：
+/// 0.0.0.0/8、回环、链路本地（169.254/16）、组播与保留段（≥224）不能当候选。
+pub fn is_dialable_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    !(o[0] == 0 || o[0] == 127 || (o[0] == 169 && o[1] == 254) || o[0] >= 224)
+}
+
+/// 与 Worker `isDialableV6` 对齐：只留全球单播 2000::/3 与 ULA fc00::/7，
+/// 去掉 `::`、`::1`、链路本地 fe80::/10 和组播 ff00::/8。
+pub fn is_dialable_v6(ip: Ipv6Addr) -> bool {
+    if ip.is_unspecified() || ip.is_loopback() {
+        return false;
+    }
+    let first = ip.segments()[0];
+    if (first & 0xffc0) == 0xfe80 || (first & 0xff00) == 0xff00 {
+        return false;
+    }
+    (first & 0xe000) == 0x2000 || (first & 0xfe00) == 0xfc00
+}
+
+/// 这个地址能不能报给服务端。
+///
+/// Worker 的候选规则是「私网/共享段直接放行，公网必须等于请求的来源 IP」。
+/// 客户端这边提前按同样的规则过滤，避免报上去被服务端丢掉还刷告警：
+///
+/// - 私网 / CGNAT 地址永远保留；
+/// - 公网 IPv4 只有等于 STUN 观测到的出口映射时才保留（光猫 PPPoE 口的
+///   `172.46.x.x`、Clash/虚拟网卡的 `198.18.x.x`、运营商内网分配的公网段等
+///   都既不是私网又不是出口，报上去只会被服务端丢弃）；
+/// - 拿不到 STUN 映射（`public == None`）或者 STUN 只给了 IPv6 时无法比较来源，
+///   沿用服务端在同样情况下的宽松规则——否则一台直接持有公网 IP、STUN 又不通
+///   的主机会把自己的地址过滤光，永远注册不上。
+pub fn dialable_candidate(addr: SocketAddr, public: Option<SocketAddr>) -> bool {
+    match addr.ip() {
+        IpAddr::V4(ip) => {
+            if !is_dialable_v4(ip) {
+                return false;
+            }
+            if is_private_v4(ip) {
+                return true;
+            }
+            match public {
+                Some(exit) if exit.is_ipv4() => addr == exit,
+                _ => true,
+            }
+        }
+        IpAddr::V6(ip) => is_dialable_v6(ip),
+    }
+}
+
+/// 数据面 v2 要上报的候选：公网映射 + 本机网卡地址（外加外壳注入的地址）。
+///
+/// 公网映射必须是「隧道这个 socket」问出来的——另起端口学到的属于那个端口。
+/// 所有候选统一过 [`dialable_candidate`] 与隧道路由过滤，免得服务端丢弃后
+/// 每次注册都回一条 `dropped_candidates` 告警。
+pub fn v2_candidates(
+    wire: &crate::wire::WirePeer,
+    public: Option<SocketAddr>,
+    extra: &[IpAddr],
+) -> Vec<String> {
+    let port = wire.local_addr.port();
+    let mut raw: Vec<SocketAddr> = Vec::new();
+    if let Some(addr) = public {
+        raw.push(addr);
+    }
+    let local = wire.local_addr;
+    if !local.ip().is_unspecified() && !local.ip().is_loopback() {
+        raw.push(local);
+    }
+    raw.extend(local_v4_candidates(port));
+    for ip in extra {
+        raw.push(SocketAddr::new(*ip, port));
+    }
+    // v6 只在本机真有 v6 socket 时报：报了一条自己发不出去的地址，
+    // 对端会一直往那儿打，表现为「有候选但永远连不上」
+    if wire.local_addr6.is_some() {
+        raw.extend(local_v6_candidates(port));
+    }
+    // TUN 起来后本机地址里会多出虚拟地址，报出去会让对端把握手发进隧道
+    let mut out: Vec<String> = raw
+        .into_iter()
+        .filter(|addr| dialable_candidate(*addr, public) && !wire.in_tunnel(addr))
+        .map(|addr| addr.to_string())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 #[cfg(test)]
@@ -681,5 +783,79 @@ mod tests {
         let local: SocketAddr = "192.168.1.9:5000".parse().unwrap();
         let got = host_candidates(local, local, &[]);
         assert_eq!(got.first(), Some(&host_of("192.168.1.9")));
+    }
+
+    fn addr(text: &str) -> SocketAddr {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn dialable_candidate_filters_non_private_non_exit_public_ipv4() {
+        let exit = Some(addr("120.231.175.168:55914"));
+        // 常见运营商/光猫场景：172.46.x 既不是 RFC1918 也不是出口，必须丢
+        assert!(!dialable_candidate(addr("172.46.9.183:51820"), exit));
+        // Clash / 虚拟网卡 benchmark 段
+        assert!(!dialable_candidate(addr("198.18.0.1:51820"), exit));
+        // 另一个公网地址不等于出口
+        assert!(!dialable_candidate(addr("1.2.3.4:51820"), exit));
+        // 等于 STUN 出口映射的地址要留（直挂公网 IP 的主机）
+        assert!(dialable_candidate(addr("120.231.175.168:55914"), exit));
+        // 同出口 IP 但端口对不上：外部映射是另一个端口，本机这个报上去没用
+        assert!(!dialable_candidate(addr("120.231.175.168:51820"), exit));
+        // 私网、CGNAT（含 172.16~31、100.64~127）一律保留
+        for kept in [
+            "10.0.0.5:51820",
+            "10.159.207.26:51820",
+            "172.16.0.1:51820",
+            "172.31.255.254:51820",
+            "192.168.33.1:51820",
+            "100.68.218.165:51820",
+            "100.127.0.1:51820",
+        ] {
+            assert!(dialable_candidate(addr(kept), exit), "{kept} 应保留");
+        }
+        // 回环 / 0 / 链路本地 / 组播保留段怎么都不行
+        for bad in [
+            "0.0.0.0:51820",
+            "127.0.0.1:51820",
+            "169.254.3.4:51820",
+            "224.0.0.1:51820",
+            "255.255.255.255:51820",
+        ] {
+            assert!(!dialable_candidate(addr(bad), exit), "{bad} 应丢弃");
+        }
+    }
+
+    #[test]
+    fn dialable_candidate_falls_back_when_stun_unavailable_or_v6_mapping() {
+        // STUN 失败：分不清出口，公网地址先保留（VPS 直挂公网 IP 时靠它）
+        assert!(dialable_candidate(addr("1.2.3.4:51820"), None));
+        assert!(dialable_candidate(addr("172.46.9.183:51820"), None));
+        // STUN 只给了 IPv6 时没法比 IPv4 来源，服务端同样放行
+        let v6_exit = Some(addr("[2409:8a56::1]:3478"));
+        assert!(dialable_candidate(addr("172.46.9.183:51820"), v6_exit));
+        // 无论有没有公网映射，保留段与链路本地都不报
+        assert!(!dialable_candidate(addr("169.254.1.1:51820"), None));
+    }
+
+    #[test]
+    fn dialable_candidate_handles_ipv6_ranges() {
+        let exit = Some(addr("120.231.175.168:55914"));
+        for kept in [
+            "[2409:8a56:2280:2c0::1]:51820",
+            "[240e:3bd:328f:4bf0::1]:51820",
+            "[fd40:d774:e8a2::1]:51820",
+        ] {
+            assert!(dialable_candidate(addr(kept), exit), "{kept} 应保留");
+        }
+        for bad in [
+            "[::]:51820",
+            "[::1]:51820",
+            "[fe80::1]:51820",
+            "[ff02::1]:51820",
+            "[::ffff:192.168.1.1]:51820",
+        ] {
+            assert!(!dialable_candidate(addr(bad), exit), "{bad} 应丢弃");
+        }
     }
 }

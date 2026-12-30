@@ -1235,34 +1235,15 @@ async fn cmd_up_v2(args: &[String]) -> Result<()> {
         .stun_probe_blocking(&stun, std::time::Duration::from_millis(1500))
         .await;
     let nat = qp2p_core::stun::classify(&observations);
-    let public = observations
-        .iter()
-        .map(|(_, mapped)| *mapped)
-        .find(|a| matches!(a.ip(), std::net::IpAddr::V4(_)))
-        .or_else(|| observations.first().map(|(_, m)| *m));
+    let public = qp2p_core::stun::pick_mapping(&observations);
     match public {
         Some(addr) => println!("公网映射 {addr}（NAT {}）", nat.as_str()),
         None => println!("公网映射 未知（STUN 不可达，只能靠内网候选）"),
     }
 
-    let port = wire.local_addr.port();
-    let mut candidates: Vec<String> = Vec::new();
-    if let Some(addr) = public {
-        candidates.push(addr.to_string());
-    }
-    if !bind.ip().is_unspecified() && !bind.ip().is_loopback() {
-        candidates.push(bind.to_string());
-    }
-    for addr in qp2p_core::socket::local_v4_candidates(port) {
-        candidates.push(addr.to_string());
-    }
-    if wire.local_addr6.is_some() {
-        for addr in qp2p_core::socket::local_v6_candidates(port) {
-            candidates.push(addr.to_string());
-        }
-    }
-    candidates.sort();
-    candidates.dedup();
+    // 统一走 core 的候选构造：过滤掉服务端必丢的地址（既非私网又非 STUN 出口），
+    // 免得每次注册都收到一条「服务端丢弃了 N 个候选」
+    let candidates = qp2p_core::socket::v2_candidates(&wire, public, &[]);
 
     let wanted_ip: Option<Ipv4Addr> = network.virtual_ip.as_deref().and_then(|s| s.parse().ok());
     let wire_key = wire.public_key();

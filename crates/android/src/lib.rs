@@ -447,25 +447,12 @@ pub fn prepare(config: StartConfig) -> Result<PreparedInfo> {
             .stun_probe_blocking(&stun, Duration::from_millis(1500))
             .await;
         let nat = qp2p_core::stun::classify(&observations);
-        let public = observations
-            .iter()
-            .map(|(_, mapped)| *mapped)
-            .find(|a| matches!(a.ip(), IpAddr::V4(_)))
-            .or_else(|| observations.first().map(|(_, m)| *m));
+        let public = qp2p_core::stun::pick_mapping(&observations);
 
-        let port = wire.local_addr.port();
-        let mut candidates: Vec<String> = Vec::new();
-        if let Some(addr) = public {
-            candidates.push(addr.to_string());
-        }
-        if !wire.local_addr.ip().is_unspecified() && !wire.local_addr.ip().is_loopback() {
-            candidates.push(wire.local_addr.to_string());
-        }
-        for ip in &local_ips {
-            candidates.push(SocketAddr::new(IpAddr::V4(*ip), port).to_string());
-        }
-        candidates.sort();
-        candidates.dedup();
+        // 与桌面端同一套候选过滤：公网地址必须等于 STUN 出口，私网/CGNAT 保留，
+        // 链路本地/保留段过滤（Kotlin 枚举出来的网卡地址也走这里）
+        let extra: Vec<IpAddr> = local_ips.iter().copied().map(IpAddr::V4).collect();
+        let candidates = qp2p_core::socket::v2_candidates(&wire, public, &extra);
 
         let display = if name.trim().is_empty() {
             node_id.to_string()[..8].to_string()

@@ -168,6 +168,29 @@ pub fn classify(observations: &[(IpAddr, SocketAddr)]) -> NatKind {
     }
 }
 
+/// 从一组观测里挑出要上报的公网映射。
+///
+/// - 有 IPv4 观测就优先用 IPv4（解析 STUN 服务器也优先 v4，两条路径一致）；
+/// - 同一个映射被多台服务器看到时取多数：个别服务器看到不同端口往往是探测
+///   间隙映射重建或对称 NAT 的抖动，取多数能让定期 STUN 不来回跳端口。
+pub fn pick_mapping(observations: &[(IpAddr, SocketAddr)]) -> Option<SocketAddr> {
+    let mut best: Option<(SocketAddr, usize)> = None;
+    for (_, mapped) in observations {
+        if !mapped.is_ipv4() {
+            continue;
+        }
+        let votes = observations
+            .iter()
+            .filter(|(_, other)| other == mapped)
+            .count();
+        if best.is_none_or(|(_, top)| votes > top) {
+            best = Some((*mapped, votes));
+        }
+    }
+    best.map(|(addr, _)| addr)
+        .or_else(|| observations.first().map(|(_, mapped)| *mapped))
+}
+
 fn parse_xor_mapped(value: &[u8]) -> Result<SocketAddr, StunError> {
     if value.len() < 4 {
         return Err(StunError::BadAttribute);
@@ -377,6 +400,26 @@ mod tests {
             parse_binding_response(&buf).unwrap_err(),
             StunError::UnsupportedFamily(0x02)
         );
+    }
+
+    #[test]
+    fn pick_mapping_prefers_ipv4_and_majority() {
+        let v4a: SocketAddr = "120.231.175.168:55914".parse().unwrap();
+        let v4b: SocketAddr = "120.231.175.168:55915".parse().unwrap();
+        let v6: SocketAddr = "[2409:8a56::1]:3478".parse().unwrap();
+        let server = |n: u8| IpAddr::V4(Ipv4Addr::new(1, 1, 1, n));
+
+        // 两台看到同一映射、一台看到另一个端口：取多数
+        let obs = vec![
+            (server(1), v4a),
+            (server(2), v4b),
+            (server(3), v4a),
+            (server(4), v6),
+        ];
+        assert_eq!(pick_mapping(&obs), Some(v4a));
+        // 只有 IPv6 响应时回退到第一条
+        assert_eq!(pick_mapping(&[(server(1), v6)]), Some(v6));
+        assert_eq!(pick_mapping(&[]), None);
     }
 
     #[test]
