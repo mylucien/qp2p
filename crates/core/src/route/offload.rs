@@ -7,14 +7,14 @@ const ACK: u8 = 0x10;
 const PSH: u8 = 0x08;
 
 fn sum(mut acc: u64, data: &[u8]) -> u64 {
-    let mut it = data.chunks_exact(8);
-    for c in &mut it {
-        let v = u64::from_be_bytes(c.try_into().unwrap());
+    let (chunks, tail) = data.as_chunks::<8>();
+    for c in chunks {
+        let v = u64::from_be_bytes(*c);
         acc += (v >> 32) + (v & 0xffff_ffff);
     }
-    let mut tail = [0u8; 8];
-    tail[..it.remainder().len()].copy_from_slice(it.remainder());
-    let v = u64::from_be_bytes(tail);
+    let mut last = [0u8; 8];
+    last[..tail.len()].copy_from_slice(tail);
+    let v = u64::from_be_bytes(last);
     acc + (v >> 32) + (v & 0xffff_ffff)
 }
 
