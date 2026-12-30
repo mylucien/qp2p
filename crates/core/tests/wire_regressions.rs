@@ -185,3 +185,63 @@ async fn passphrase_must_match() {
     }
     assert!(psk_from_passphrase("short", "home").is_err());
 }
+
+/// 和产品里一样装上成员解析器：`member` 返回 false 的公钥视为不在目录里。
+fn members(p: &WirePeer, allowed: Arc<std::sync::atomic::AtomicBool>) {
+    p.set_ip_resolver(Arc::new(move |_| {
+        allowed
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .then_some(std::net::Ipv4Addr::new(10, 0, 0, 1))
+    }));
+}
+
+fn ip_packet() -> Vec<u8> {
+    let mut ip = vec![0u8; 28];
+    (ip[0], ip[3], ip[9]) = (0x45, 28, 17);
+    ip[12..20].copy_from_slice(&[10, 0, 0, 1, 10, 0, 0, 2]);
+    ip
+}
+
+#[tokio::test]
+async fn non_member_cannot_connect_or_keep_sending() {
+    let ((victim, vp), (other, _)) = (peer().await, peer().await);
+    let allowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    members(&victim, allowed.clone());
+
+    other.connect(vp, &[victim.local_addr]).await.unwrap();
+    drain(&victim).await;
+    drain(&other).await;
+    assert_eq!(victim.session_count().await, 0, "非成员握手成功了");
+
+    // 成为成员后，重发的 init 能通过
+    allowed.store(true, std::sync::atomic::Ordering::Relaxed);
+    other.connect(vp, &[victim.local_addr]).await.unwrap();
+    drain(&victim).await;
+    drain(&other).await;
+    other.send(&vp, &ip_packet()).await.unwrap();
+    assert_eq!(drain(&victim).await, vec![ip_packet()]);
+
+    // 被移出网络：已有会话也要断
+    allowed.store(false, std::sync::atomic::Ordering::Relaxed);
+    other.send(&vp, &ip_packet()).await.unwrap();
+    assert!(drain(&victim).await.is_empty(), "移除后还能送包");
+    assert_eq!(victim.session_count().await, 0);
+}
+
+#[tokio::test]
+async fn traffic_on_old_session_must_not_cancel_rekey() {
+    let ((a, ap), (b, bp)) = (peer().await, peer().await);
+    establish(&a, &b, ap, bp).await;
+    drain(&b).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    a.connect(bp, &[b.local_addr]).await.unwrap();
+    b.send(&ap, b"old session traffic").await.unwrap(); // B 还没看到新 init
+    drain(&a).await;
+    drain(&b).await; // B 回 resp
+    let (mut pkt, mut out) = (vec![0u8; 70000], vec![0u8; 70000]);
+    let mut completed = false;
+    while let Ok(r) = timeout(Duration::from_millis(150), a.recv(&mut pkt, &mut out)).await {
+        completed |= matches!(r, Ok(Incoming::Handshake { .. }));
+    }
+    assert!(completed, "重协商被旧会话上的包取消了");
+}

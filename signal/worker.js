@@ -3481,7 +3481,10 @@ export class NetworkRoom {
   }
 
   deleteNode(nodeId) {
+    const node = this.getNode(nodeId);
     this.sql.exec("DELETE FROM nodes WHERE node_id = ?", nodeId);
+    // 成员移除要立刻告诉所有人（含 lazy）：数据面靠目录判断谁有权连进来
+    if (node) this.emit(BROADCAST, "peer_removed", { node_id: nodeId, virtual_ip: node.virtual_ip });
   }
 
   touchNode(nodeId, now) {
@@ -4689,8 +4692,6 @@ export class NetworkRoom {
       this.deleteNode(id);
       this.dropNodeEvents(id);
       this.announceOffline(id, node.name);
-      // 让在线对端把它从目录里删掉并拆会话：客户端不再只靠令牌有效性判断成员
-      this.emit(BROADCAST, "peer_removed", { node_id: id, name: node.name });
       kicked.push({ node_id: id, name: node.name });
     }
     return json({ ok: true, removed: kicked.length, kicked });
