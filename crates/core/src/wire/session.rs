@@ -295,23 +295,32 @@ impl SessionTable {
         if slots.next == Some(index) {
             slots.next = None;
         }
-        if let Some(old) = slots.previous.replace(slots.current) {
-            self.by_index.remove(&old);
-        }
+        let old_prev = slots.previous.replace(slots.current);
         slots.current = index;
+        // 从 previous 提升时 old_prev 就是 index 自己：不能把它从 by_index 删掉
+        if let Some(old) = old_prev {
+            if old != index {
+                self.by_index.remove(&old);
+            }
+        }
     }
 
-    /// 某条会话解密成功后调用：确认 next，并让 current 知道对端还活着。
+    /// 某条会话解密成功后调用。
+    ///
+    /// 不管来包落在哪个槽（current / next / previous），都把它提为 current：
+    /// 双方同时发起握手时会各有一把「自己发起」的会话，各自都往自己的那把发；
+    /// 如果只提升 next，对端在另一把上发来的数据不会改变我方发包选的那把，
+    /// 于是两边永远发在两个不同的会话上，回包互相解不开，3 秒后双双判黑洞。
+    /// 跟随对端实际用来发包的会话（WireGuard 的做法），两边自然收敛到同一把。
     pub fn heard(&mut self, remote: &[u8; 32], index: u32, data: bool) {
         let Some(slots) = self.by_remote.get(remote).copied() else {
             return;
         };
-        if slots.next == Some(index) {
+        if slots.current != index {
             self.promote(*remote, index);
-        } else if slots.current != index {
-            if let Some(cur) = self.by_index.get_mut(&slots.current) {
-                cur.heard(data);
-            }
+        }
+        if let Some(session) = self.by_index.get_mut(&index) {
+            session.heard(data);
         }
     }
 
@@ -571,6 +580,50 @@ mod tests {
         let idx3 = table.fresh_index();
         table.insert(Session::new(idx3, 1, *b.public(), endpoint(), build()));
         assert!(table.by_index(idx1).is_none(), "第三把进来，最老的退场");
+    }
+
+    /// 收到落在 previous / next / current 任意槽的包，都应把该会话提为
+    /// current（跟随对端发包用的那一把），且不能误删被提升的会话。
+    #[test]
+    fn inbound_session_is_always_promoted_and_kept() {
+        let a = StaticKeys::generate();
+        let b = StaticKeys::generate();
+        let pro = prologue("home");
+        let psk = default_psk("home", b.public());
+        let build = || {
+            let mut init = Handshake::initiator(&a, b.public(), &psk, &pro).unwrap();
+            let mut resp = Handshake::responder(&b, &psk, &pro).unwrap();
+            let mut buf = [0u8; 256];
+            let n = init.write_message(&[], &mut buf).unwrap();
+            let mut payload = [0u8; 256];
+            resp.read_message(&buf[..n], &mut payload).unwrap();
+            let n2 = resp.write_message(&[], &mut buf).unwrap();
+            init.read_message(&buf[..n2], &mut payload).unwrap();
+            init.into_transport().unwrap()
+        };
+
+        let mut table = SessionTable::default();
+        let first = table.fresh_index();
+        table.insert(Session::new(first, 1, *b.public(), endpoint(), build()));
+        let second = table.fresh_index();
+        table.insert_responder(Session::new(second, 1, *b.public(), endpoint(), build()));
+
+        // next 槽来包 → 提升为 current，旧的降为 previous
+        table.heard(b.public(), second, true);
+        assert_eq!(table.by_remote(b.public()).unwrap().local_index, second);
+        assert!(
+            table.by_index(first).is_some(),
+            "降为 previous 的会话仍要能收包"
+        );
+
+        // previous 槽来包 → 反过来提升它，且不能把它自己从 by_index 删掉
+        table.heard(b.public(), first, true);
+        assert_eq!(table.by_remote(b.public()).unwrap().local_index, first);
+        assert!(
+            table.by_index(first).is_some(),
+            "被提升的 previous 不能被误删"
+        );
+        assert!(table.by_index(second).is_some());
     }
 
     #[test]

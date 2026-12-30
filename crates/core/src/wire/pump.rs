@@ -58,14 +58,16 @@ impl PumpRoutes {
         self.endpoints.get(remote)
     }
 
-    /// 候选按「v6 优先」排一下。
+    /// 候选按「v4 优先」排：IPv4 排在前面，IPv6 留给 IPv4 不通时再试。
     ///
-    /// 两个都在同一运营商 v6 网络里的节点，v6 直连能完全绕开 NAT；
-    /// 即使不绕，v6 路由通常也更短。握手是并行发给所有候选的，
-    /// 这里的顺序只决定「谁的探针先出去」——先后几十毫秒，但先到的那个
-    /// 决定了建成的是哪条路径。
-    pub fn prefer_v6(addr: &mut [SocketAddr]) {
-        addr.sort_by_key(|a| !a.is_ipv6());
+    /// 跨运营商时 IPv6 直连未必通（实测 CMCC ↔ 电信 v6 路径单向丢包/黑洞，
+    /// 握手能过、数据全掉），如果 IPv6 探针和 IPv4 一起发、谁先回包就用谁，
+    /// 经常选中这条坏 v6 路径，3 秒判定黑洞后才回退到 v4，表现为每几秒卡死。
+    /// 所以 `connect` 会先只向 v4 候选发探针，把 v6 延后到约 400ms 仍无应答时
+    /// 再补发（见 `spawn_retransmit`），两端都在同一运营商 v6 网络时仍能切到
+    /// v6 直连，只是慢 400ms。
+    pub fn prefer_v4(addr: &mut [SocketAddr]) {
+        addr.sort_by_key(|a| !a.is_ipv4());
     }
 
     /// 清空整张表（信令给了新快照时重建）。

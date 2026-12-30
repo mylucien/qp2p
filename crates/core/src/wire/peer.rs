@@ -214,6 +214,9 @@ struct Pending {
     /// 本轮的 init 原文与目标地址：同一轮里只用这一个握手
     pkt: Vec<u8>,
     endpoints: Vec<SocketAddr>,
+    /// 第一轮不发、等 IPv4 没应答再补发的候选（目前是 IPv6 地址）。
+    /// 见 `PumpRoutes::prefer_v4` 的说明。
+    deferred: Vec<SocketAddr>,
 }
 
 /// 正在握手时缓存的内层包。
@@ -368,18 +371,30 @@ impl WirePeer {
     fn spawn_retransmit(&self, index: u32) {
         let me = self.me.clone();
         tokio::spawn(async move {
-            for gap in [200u64, 200, 250, 250, 300, 300, 500, 500] {
+            for (step, gap) in [200u64, 200, 250, 250, 300, 300, 500, 500]
+                .into_iter()
+                .enumerate()
+            {
                 let jitter = rand::Rng::gen_range(&mut rand::thread_rng(), 0..=60);
                 tokio::time::sleep(Duration::from_millis(gap - 30 + jitter)).await;
                 let Some(peer) = me.upgrade() else { return };
                 // 握手完成或超时清掉后表里就没有了
-                let Some((pkt, endpoints)) = peer
-                    .pending
-                    .lock()
-                    .await
-                    .get(&index)
-                    .map(|p| (p.pkt.clone(), p.endpoints.clone()))
-                else {
+                // 第二轮（约 400ms）把延后的 IPv6 候选并进本轮目标再发；
+                // 之后就全地址重传
+                let Some((pkt, endpoints)) = ({
+                    let mut pending = peer.pending.lock().await;
+                    pending.get_mut(&index).map(|p| {
+                        if step >= 1 && !p.deferred.is_empty() {
+                            let deferred = std::mem::take(&mut p.deferred);
+                            for addr in deferred {
+                                if !p.endpoints.contains(&addr) {
+                                    p.endpoints.push(addr);
+                                }
+                            }
+                        }
+                        (p.pkt.clone(), p.endpoints.clone())
+                    })
+                }) else {
                     return;
                 };
                 peer.send_probe(&pkt, &endpoints).await;
@@ -411,9 +426,8 @@ impl WirePeer {
         if order.is_empty() {
             anyhow::bail!("候选地址全在虚拟网段里");
         }
-        // v6 先发：同一运营商 v6 网络里的两个节点能完全绕开 NAT，
-        // 探针先后只差几十毫秒，但先到的那条决定最终建成哪条路径。
-        super::pump::PumpRoutes::prefer_v6(&mut order);
+        // v4 先发、v6 延后：跨运营商 v6 路径可能是黑洞，不能让它抢先用上
+        super::pump::PumpRoutes::prefer_v4(&mut order);
         // 几个触发源（发包、撮合应答、静默恢复）可能挤在一起：并进同一轮，
         // 否则握手次数超过会话槽，对端还在用的旧会话会被挤掉
         let joined = {
@@ -449,6 +463,15 @@ impl WirePeer {
         remac(&mut pkt, &remote);
         self.cloak.apply(&mut pkt);
 
+        // 先只发 IPv4（有的话），IPv6 候选留到约 400ms 后仍没应答再补发：
+        // 跨运营商 v6 可能是单向黑洞，抢先生效会把 3 秒浪费在坏路径上
+        let (first, deferred): (Vec<SocketAddr>, Vec<SocketAddr>) =
+            if order.iter().any(SocketAddr::is_ipv4) {
+                order.iter().copied().partition(SocketAddr::is_ipv4)
+            } else {
+                (order.clone(), Vec::new())
+            };
+
         self.pending.lock().await.insert(
             local_index,
             Pending {
@@ -457,11 +480,12 @@ impl WirePeer {
                 local_index,
                 started: Instant::now(),
                 pkt: pkt.clone(),
-                endpoints: order.clone(),
+                endpoints: first.clone(),
+                deferred: deferred.clone(),
             },
         );
-        self.send_junk(&order).await;
-        self.send_probe(&pkt, &order).await;
+        self.send_junk(&first).await;
+        self.send_probe(&pkt, &first).await;
         self.spawn_retransmit(local_index);
         Ok(())
     }
