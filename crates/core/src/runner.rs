@@ -473,7 +473,7 @@ impl Runner {
                 });
                 tracing::debug!(
                     "[runner] 发起撮合 req={next_req} target={} key={}",
-                    target,
+                    ask.target,
                     hex::encode(&key[..4])
                 );
                 if ws_up && ws_run.as_ref().is_some_and(|w| w.request(request)) {
