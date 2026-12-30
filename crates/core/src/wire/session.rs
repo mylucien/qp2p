@@ -263,6 +263,10 @@ impl SessionTable {
     /// 否则重放一个旧 init 就能顶掉正在用的会话。
     pub fn insert_responder(&mut self, session: Session) {
         let index = session.local_index;
+        tracing::debug!(
+            "[sess] 新建应答会话 remote={} local_idx={index:#x}",
+            hex::encode(&session.remote_public[..4]),
+        );
         match self.by_remote.get_mut(&session.remote_public) {
             Some(slots) => {
                 if let Some(old) = slots.next.replace(index) {
@@ -292,6 +296,13 @@ impl SessionTable {
         if slots.current == index {
             return;
         }
+        tracing::debug!(
+            "[sess] 切换活动会话 remote={} {:#x} → {index:#x} (prev={:?} next={:?})",
+            hex::encode(&remote[..4]),
+            slots.current,
+            slots.previous,
+            slots.next,
+        );
         if slots.next == Some(index) {
             slots.next = None;
         }
@@ -385,6 +396,10 @@ impl SessionTable {
             .map(|s| s.remote_public)
             .collect();
         for remote in &suspect {
+            tracing::info!(
+                "[sess] 摘除会话 remote={}：发了没回应",
+                hex::encode(&remote[..4])
+            );
             self.remove_remote(remote);
         }
         (keepalive, suspect.len())

@@ -472,6 +472,10 @@ impl WirePeer {
                 (order.clone(), Vec::new())
             };
 
+        tracing::debug!(
+            "[wire] 发起握手 remote={} pending={local_index:#x} 立刻={first:?} 延后={deferred:?}",
+            hex::encode(&remote[..4]),
+        );
         self.pending.lock().await.insert(
             local_index,
             Pending {
@@ -993,6 +997,11 @@ impl WirePeer {
         if session.roam_to(src) {
             tracing::info!("[wire] 对端漫游 → {src}");
         }
+        tracing::debug!(
+            "[wire] 收到数据：remote={} recv_idx={index:#x} counter={} data={data} src={src}",
+            hex::encode(&remote[..4]),
+            h.counter,
+        );
         table.heard(&remote, index, data);
         let len = if data { len } else { 0 };
         Ok(Incoming::Data {
@@ -1069,6 +1078,10 @@ impl WirePeer {
         remac(&mut pkt, &remote);
         self.cloak.apply(&mut pkt);
 
+        tracing::debug!(
+            "[wire] 收到 init：remote={} local_idx={local_index:#x} remote_idx={sender:#x} src={src}",
+            hex::encode(&remote[..4]),
+        );
         self.table.lock().await.insert_responder(Session::new(
             local_index,
             sender,
@@ -1141,6 +1154,10 @@ impl WirePeer {
         let remote = entry.remote;
         let local_index = entry.local_index;
 
+        tracing::debug!(
+            "[wire] 收到 resp：remote={} local_idx={local_index:#x} remote_idx={sender:#x} src={src}",
+            hex::encode(&remote[..4]),
+        );
         self.table
             .lock()
             .await
