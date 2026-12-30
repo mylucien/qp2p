@@ -87,6 +87,7 @@ pub(crate) fn form_values(state: &State) -> FormValues {
 }
 
 /// 表单 → 配置：校验、保存都复用 `save_config`，两条路径行为一致。
+#[allow(clippy::too_many_arguments)] // 表单字段一一对应，拆结构体反而绕
 pub(crate) fn apply_form(
     state: &State,
     worker: &str,
