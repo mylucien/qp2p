@@ -15,7 +15,7 @@
  *   只粘代码、不绑 DO 的话，所有业务接口都会返回 503 并提示缺 ROOM。
  */
 
-const VERSION = "2.8.10";
+const VERSION = "2.8.15";
 const TOKEN_PREFIX = "qp2p1_";
 
 const OFFLINE_MS = 150_000; // 超过这个时间没心跳视为离线
@@ -244,7 +244,6 @@ async function route(request, url, env, ctx) {
   if (path === "/v1/register" && method === "POST") return joinOrRegister(request, env, url, true);
   if (path === "/v1/connect" && method === "POST") return connect(request, env, url);
   if (path === "/v1/leave" && method === "POST") return leave(request, env, url);
-  if (path === "/v1/events" && isRead) return events(request, env, url);
 
   return err(404, "not_found", `${method} ${path}`);
 }
@@ -1581,10 +1580,6 @@ async function connect(request, env, url) {
   return forwardToRoom(request, env, url, "/i/connect");
 }
 
-async function events(request, env, url) {
-  return forwardToRoom(request, env, url, "/i/events");
-}
-
 async function leave(request, env, url) {
   return forwardToRoom(request, env, url, "/i/leave");
 }
@@ -1993,6 +1988,10 @@ function publicNode(node, now, live = null) {
     node_id: node.node_id,
     name: node.name,
     pubkey: node.pubkey,
+    x25519: node.x25519 ?? "",
+    // 绑定签名必须一起下发：客户端要自己验一遍，不能只信服务端
+    xsig: node.xsig ?? "",
+    protocol: Number(node.protocol ?? 0),
     virtual_ip: node.virtual_ip,
     nat_type: node.nat_type,
     tls_fp: node.tls_fp,
@@ -2025,23 +2024,14 @@ function parseCandidates(raw, clientIp) {
   const out = [];
   const dropped = [];
   for (const item of raw) {
-    // 兼容两种写法："ip:port" 或 {"type":"srflx","addr":"ip:port"}
+    // 兼容两种写法："ip:port" / "[v6]:port" 或 {"type":"srflx","addr":"ip:port"}
     const text = (typeof item === "string" ? item : String(item?.addr ?? "")).trim();
-    if (!/^(\d{1,3}(\.\d{1,3}){3}):(\d{1,5})$/.test(text)) {
+    const parsed = parseCandidateAddr(text);
+    if (parsed === null) {
       dropped.push(text);
       continue;
     }
-    const [ip, portText] = text.split(":");
-    const port = Number(portText);
-    if (port < 1 || port > 65535) {
-      dropped.push(text);
-      continue;
-    }
-    if (ip.split(".").some((part) => Number(part) > 255 || part === "")) {
-      dropped.push(text);
-      continue;
-    }
-    if (!isDialable(ip, clientIp)) {
+    if (!isDialableText(parsed, clientIp)) {
       dropped.push(text);
       continue;
     }
@@ -2072,6 +2062,50 @@ function isPrivateV4(a, b) {
 /// 出口地址，正常部署不受影响。不这么限制的话，任意成员都能登记第三方地址，
 /// 让别的节点每 300ms 往那里发一个 1200 字节的 QUIC Initial——一个几字节的
 /// 请求就能换来上百 KB 的反射流量。
+/** 把 "ip:port" / "[v6]:port" 拆成 {ip, family, port}；不合法返回 null。 */
+function parseCandidateAddr(text) {
+  const v4 = /^(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})$/.exec(text);
+  if (v4) {
+    const ip = v4[1];
+    const port = Number(v4[2]);
+    if (port < 1 || port > 65535) return null;
+    if (ip.split(".").some((part) => Number(part) > 255 || part === "")) return null;
+    return { ip, family: 4, port };
+  }
+  const v6 = /^\[([0-9a-fA-F:]+)\]:([0-9]{1,5})$/.exec(text);
+  if (!v6) return null;
+  const ip = v6[1].toLowerCase();
+  const port = Number(v6[2]);
+  if (port < 1 || port > 65535) return null;
+  if (ip.length > 39) return null;
+  return { ip, family: 6, port };
+}
+
+/**
+ * 候选地址该不该收。
+ *
+ * v4 保持原来的规则（内网直接放行，公网必须等于来源地址）。v6 不能这么比：
+ * 双栈客户端走 v6 到达时 cf-connecting-ip 是 v6，而 STUN 拿到的是 v4 映射，
+ * 两者根本不可比。所以 v6 只看"这个地址本身是不是能用的公网/ULA 地址"，
+ * 放大风险由握手本身兜住：**没有合法 mac1 的包一律零回应**，而 mac1 的密钥
+ * 只有网络成员能看到，这条比"IP 相等"更硬。
+ */
+function isDialableText(parsed, clientIp) {
+  if (parsed.family === 6) return isDialableV6(parsed.ip);
+  return isDialable(parsed.ip, clientIp);
+}
+
+function isDialableV6(ip) {
+  if (ip === "::" || ip === "::1") return false;
+  const head = ip.split(":").find((part) => part !== "");
+  const first = parseInt((head ?? "0").padEnd(4, "0").slice(0, 4), 16);
+  // fe80::/10 链路本地（要 scope id，跨机器没意义）、ff00::/8 组播
+  if ((first & 0xffc0) === 0xfe80) return false;
+  if ((first & 0xff00) === 0xff00) return false;
+  // 2000::/3 全球单播、fc00::/7 ULA 都放行
+  return (first & 0xe000) === 0x2000 || (first & 0xfe00) === 0xfc00;
+}
+
 function isDialable(ip, clientIp) {
   const [a, b] = ip.split(".").map(Number);
   if (a === 0 || a === 127) return false;
@@ -2258,6 +2292,17 @@ function signingMessage(op, networkId, ts, nonce, digest) {
 }
 
 
+
+/**
+ * X25519 公钥与 node_id 的绑定原文。
+ *
+ * 必须是**无歧义**的：分隔符固定、node_id 与公钥都是定长十六进制，
+ * 不存在把两个字段挪来挪去还能拼出同一个串的情况。客户端 `wire::keys`
+ * 里有一份完全相同的拼接，改一边就必须改另一边。
+ */
+function x25519Binding(nodeId, pubkeyHex) {
+  return `qp2p-x25519|${nodeId}|${pubkeyHex}`;
+}
 
 async function verifySignature(pubkey, message, sig) {
   const text = String(sig ?? "").toLowerCase();
@@ -2949,6 +2994,8 @@ const ROOM_SCHEMA = [
     node_id      TEXT PRIMARY KEY,
     name         TEXT NOT NULL,
     pubkey       TEXT NOT NULL,
+    -- 数据面 v2 的 X25519 静态公钥（hex 64）。空串 = 老客户端，只有 QUIC 隧道
+    x25519       TEXT NOT NULL DEFAULT '',
     tls_fp       TEXT NOT NULL,
     virtual_ip   TEXT NOT NULL UNIQUE,
     nat_type     TEXT NOT NULL DEFAULT '',
@@ -2958,6 +3005,10 @@ const ROOM_SCHEMA = [
     last_seen    INTEGER NOT NULL,
     first_seen   INTEGER NOT NULL
   )`,
+  // 老库补列：v2 的 X25519 公钥。重复执行会报 duplicate column，外层循环忽略
+  `ALTER TABLE nodes ADD COLUMN x25519 TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE nodes ADD COLUMN xsig TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE nodes ADD COLUMN protocol INTEGER NOT NULL DEFAULT 0`,
   `CREATE TABLE IF NOT EXISTS reservations (
     ip         TEXT PRIMARY KEY,
     node_id    TEXT NOT NULL,
@@ -2997,6 +3048,9 @@ export class NetworkRoom {
     // 一台端口频繁变化的设备每重连一次就注册一次，`moved` 恒为 true，
     // 没有这道闸就是每 3 秒广播一次，把全网钉在 3 秒轮询档。
     this.onlineAnnounced = new Map();
+    // 候选推送的时间戳，与 peer_online 的节流分开：刚注册过的节点 60 秒内
+    // 不允许广播 peer_online，但换了地址必须立刻告诉对端。
+    this.candidatePushedAt = new Map();
     // 由 loadNet 每次请求重设：请求带来的网络上下文是否已经过期 / 属于已删除的网络
     this.stale = false;
     this.gone = false;
@@ -3015,7 +3069,15 @@ export class NetworkRoom {
 
   /** 幂等建表并记录 schema_version。结构演进走内部迁移，DO 类名永久冻结。 */
   initSchema() {
-    for (const stmt of ROOM_SCHEMA) this.sql.exec(stmt);
+    for (const stmt of ROOM_SCHEMA) {
+      try {
+        this.sql.exec(stmt);
+      } catch (e) {
+        // 只容忍「列已存在」：ALTER 是给老库补列的，重复执行必然报这个
+        const msg = e instanceof Error ? e.message : String(e);
+        if (!/duplicate column/i.test(msg)) throw e;
+      }
+    }
     const row = this.sql.exec("SELECT v FROM meta WHERE k = 'schema_version'").toArray()[0];
     if (!row) {
       this.sql.exec(
@@ -3059,7 +3121,6 @@ export class NetworkRoom {
       if (path === "/i/join" && method === "POST") return await this.handleJoinRegister(request, false);
       if (path === "/i/register" && method === "POST") return await this.handleJoinRegister(request, true);
       if (path === "/i/connect" && method === "POST") return await this.handleConnect(request);
-      if (path === "/i/events" && method === "GET") return await this.handleEvents(request);
       if (path === "/i/leave" && method === "POST") return await this.handleLeave(request);
 
       // 管理面：鉴权与审计留在 Worker（控制面），这里只做数据面
@@ -3397,11 +3458,15 @@ export class NetworkRoom {
 
   putNode(n) {
     this.sql.exec(
-      `INSERT INTO nodes (node_id, name, pubkey, tls_fp, virtual_ip, nat_type, advertise,
-                          candidates, candidates_at, last_seen, first_seen)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO nodes (node_id, name, pubkey, x25519, xsig, protocol, tls_fp,
+                          virtual_ip, nat_type, advertise, candidates, candidates_at,
+                          last_seen, first_seen)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(node_id) DO UPDATE SET
          name = excluded.name,
+         x25519 = excluded.x25519,
+         xsig = excluded.xsig,
+         protocol = excluded.protocol,
          tls_fp = excluded.tls_fp,
          virtual_ip = excluded.virtual_ip,
          nat_type = excluded.nat_type,
@@ -3409,8 +3474,9 @@ export class NetworkRoom {
          candidates = excluded.candidates,
          candidates_at = excluded.candidates_at,
          last_seen = excluded.last_seen`,
-      n.node_id, n.name, n.pubkey, n.tls_fp, n.virtual_ip, n.nat_type,
-      n.advertise, n.candidates, n.candidates_at, n.last_seen, n.first_seen,
+      n.node_id, n.name, n.pubkey, n.x25519 ?? "", n.xsig ?? "", n.protocol ?? 0,
+      n.tls_fp, n.virtual_ip, n.nat_type, n.advertise, n.candidates, n.candidates_at,
+      n.last_seen, n.first_seen,
     );
   }
 
@@ -3545,8 +3611,23 @@ export class NetworkRoom {
    * v3.0 一律落库（B1「有 socket 就不落库」留作后续优化）：落库才能让断线重连
    * 用 since 补齐。直投只是省掉一轮 wakeup 延迟，不是替代。
    */
-  emit(to, type, payload) {
+  /** 客户端声明了 `lazy`：不需要在线状态广播，撮合事件不需要补发。 */
+  isLazy(ws) {
+    return String(this.attachment(ws).caps ?? "").split(",").includes("lazy");
+  }
+
+  emit(to, type, payload, { presence = false } = {}) {
     const data = payload ?? {};
+    if (to !== BROADCAST && type === "punch_request") {
+      // 打洞请求几秒后就没用了。对端在线就直接推，不写库（seq 0 不推进游标）
+      const ws = this.socketIndex().get(to);
+      if (ws && this.isLazy(ws) && this.deliver(ws, wsEvent(0, type, data)) !== false) return 0;
+    }
+    if (to === BROADCAST && presence) {
+      const all = this.state.getWebSockets?.() ?? [];
+      // 全是 lazy 连接时没有人要这条事件，连行都不写
+      if (all.length > 0 && all.every((ws) => this.isLazy(ws))) return 0;
+    }
     this.sql.exec(
       "INSERT INTO events (to_node, type, payload, created_at) VALUES (?, ?, ?, ?)",
       to, type, JSON.stringify(data), Date.now(),
@@ -3555,7 +3636,9 @@ export class NetworkRoom {
 
     const msg = wsEvent(seq, type, data);
     if (to === BROADCAST) {
-      for (const ws of this.state.getWebSockets?.() ?? []) this.deliver(ws, msg);
+      for (const ws of this.state.getWebSockets?.() ?? []) {
+        if (!(presence && this.isLazy(ws))) this.deliver(ws, msg);
+      }
     } else {
       const ws = this.socketIndex().get(to);
       if (ws) this.deliver(ws, msg);
@@ -3581,7 +3664,7 @@ export class NetworkRoom {
    * 被节流也不会漏掉新地址：对端要拨号时会走 `/i/connect` 撮合，服务端每次都从
    * nodes 表读**最新** candidates 投给 `punch_request`，不依赖这条广播。
    */
-  announceOnline(node, now, force) {
+  announceOnline(node, now, force, identityChanged = false) {
     const key = node.node_id;
     const gap = Number(this.env.ONLINE_ANNOUNCE_MS ?? ONLINE_ANNOUNCE_MS);
     const last = this.onlineAnnounced.get(key) ?? 0;
@@ -3589,7 +3672,9 @@ export class NetworkRoom {
     // 这张表只增不减会随节点数涨到上限（256），这里顺手做个简单的容量保护
     if (this.onlineAnnounced.size > 1024) this.onlineAnnounced.clear();
     this.onlineAnnounced.set(key, now);
-    this.emit(BROADCAST, "peer_online", publicNode(node, now));
+    // 身份变化（新成员、换公钥/地址/名字）所有人都要知道；单纯上下线或换候选，
+    // lazy 客户端撮合时当场就能拿到
+    this.emit(BROADCAST, "peer_online", publicNode(node, now), { presence: !identityChanged });
     return true;
   }
 
@@ -3679,12 +3764,11 @@ export class NetworkRoom {
       }
     }
 
-    const peerCandidates = safeParseArray(peer.candidates);
+    // 候选优先从 WS attachment 取：有长连接的节点地址存在 socket 上，稳态不写库
+    const peerCandidates = this.candidatesOf(target, peer);
     if (peerCandidates.length === 0) {
       return { ok: false, status: 409, error: "target_no_candidates", detail: "对端还没有上报候选地址" };
     }
-
-    const t = now + 500;
     // commit=false 只做预检：HTTP 路径要先把 nonce 占掉才允许产生副作用。
     // 频率上限也只管真正产生副作用的那次——放进预检会让"重放"被判成 429，
     // 把更该报出来的 nonce 复用盖掉。
@@ -3710,12 +3794,12 @@ export class NetworkRoom {
         }
       }
       this.punchAt.set(budgetKey, now);
+      // 不再带 t=now+500：收到推送即刻发探针，两端时钟偏差不再影响打洞
       this.emit(target, "punch_request", {
         from,
         from_name: self.name,
         virtual_ip: self.virtual_ip,
-        candidates: safeParseArray(self.candidates),
-        t,
+        candidates: this.candidatesOf(from, self),
         server_ms: now,
       });
     }
@@ -3723,11 +3807,12 @@ export class NetworkRoom {
     return {
       ok: true,
       reply: {
-        t,
+        // 在线状态当场返回：能走到这里说明对端在线且有候选
+        online: true,
         target_last_seen: peer.last_seen,
         target_candidates: peerCandidates,
         target_virtual_ip: peer.virtual_ip,
-        target_tls_fp: peer.tls_fp,
+        // tls_fp 钉扎随 TLS 一起移除（数据面改成 Noise 静态公钥绑定）
         server_ms: now,
       },
     };
@@ -3806,6 +3891,31 @@ export class NetworkRoom {
       );
     }
 
+    // 数据面 v2 的 X25519 公钥：可选（老客户端不发）。带了就必须用这个节点的
+    // Ed25519 身份把它签住，否则任何人都能替别人的 node_id 挂一把自己的公钥，
+    // 再冒充它对端接走流量。绑定的原文见 x25519Binding()。
+    let x25519 = "";
+    const rawX = body.x25519 === undefined || body.x25519 === null ? "" : String(body.x25519).toLowerCase();
+    if (rawX !== "") {
+      if (!/^[0-9a-f]{64}$/.test(rawX)) {
+        return err(400, "invalid_x25519", "x25519 必须是 64 位十六进制（32 字节 X25519 公钥）");
+      }
+      const xsig = String(body.xsig ?? "").toLowerCase();
+      if (!/^[0-9a-f]{128}$/.test(xsig)) {
+        return err(400, "invalid_xsig", "xsig 必须是 128 位十六进制（Ed25519 签名）");
+      }
+      // verifySignature 成功返回 null、失败返回原因串（不是布尔）
+      const badBinding = await verifySignature(pubkey, x25519Binding(nodeId, rawX), xsig);
+      if (badBinding) {
+        return err(
+          403,
+          "bad_x25519_binding",
+          `xsig 没有把这个 X25519 公钥绑到该 node_id：${badBinding}`,
+        );
+      }
+      x25519 = rawX;
+    }
+
     const now = Date.now();
     // join / register 幂等：不占 nonce（省两次写入），与 legacy 一致
     const bad = await this.verifyReq({
@@ -3867,10 +3977,27 @@ export class NetworkRoom {
       });
     }
 
+    // 这条连接如果是长连接：候选改放 attachment，稳态下地址没变就不写 SQLite
+    const idx = this.socketIndex();
+    const liveWs = idx.get(nodeId);
+    const prevCandidates = this.candidatesOf(nodeId, existing ?? {}, idx);
+    const effectiveCandidates =
+      candidates.length > 0 ? candidates : safeParseArray(existing?.candidates);
+    if (liveWs && candidates.length > 0) {
+      this.updateAttachment(liveWs, { candidates: effectiveCandidates });
+    }
+
     const record = {
       node_id: nodeId,
       name: String(body.name ?? existing?.name ?? nodeId.slice(0, 8)).slice(0, 48),
       pubkey,
+      // 没带就沿用上次的：老客户端（或暂时不带）不该把已有绑定抹掉
+      x25519: x25519 || String(existing?.x25519 ?? ""),
+      // 不带新公钥时，旧签名仍然对应旧公钥，可以一起沿用；带了就必须用新的
+      xsig: x25519 ? String(body.xsig ?? "") : String(existing?.xsig ?? ""),
+      protocol: Number.isSafeInteger(Number(body.protocol))
+        ? Number(body.protocol)
+        : Number(existing?.protocol ?? 0),
       tls_fp: String(body.tls_fp ?? existing?.tls_fp ?? "").slice(0, 128),
       virtual_ip: virtualIp,
       nat_type: String(body.nat_type ?? existing?.nat_type ?? "unknown").slice(0, 16),
@@ -3879,32 +4006,59 @@ export class NetworkRoom {
           ? body.advertise.slice(0, 8).map(String)
           : JSON.parse(existing?.advertise ?? "[]"),
       ),
-      candidates: JSON.stringify(
-        candidates.length > 0 ? candidates : JSON.parse(existing?.candidates ?? "[]"),
-      ),
+      // 有 socket 时地址以 attachment 为准，这一列保持原值不动（少一次写）
+      candidates: liveWs
+        ? (existing?.candidates ?? JSON.stringify(effectiveCandidates))
+        : JSON.stringify(effectiveCandidates),
       // 地址最后上报时间与 last_seen 分开：换网判断看这个
       candidates_at: candidates.length > 0 ? now : Number(existing?.candidates_at ?? 0),
       last_seen: now,
       first_seen: Number(existing?.first_seen ?? 0) || now,
     };
 
-    try {
-      this.putNode(record);
-    } catch (e) {
-      // virtual_ip 有 UNIQUE 约束：并发下两个节点同时算到同一地址的概率极低，但一旦发生要让调用方重试
-      return err(409, "virtual_ip_taken", `地址 ${virtualIp} 刚被占用，重试一次：${e instanceof Error ? e.message : String(e)}`);
+    // 只在「行不存在」或「展示字段真的变了」时落库。纯心跳式注册（长连接节点
+    // 每 2 小时一次、地址没变）以前会整行 UPSERT，包括 candidates 的 JSON；
+    // 现在有 socket 的节点走 attachment，这一类写可以直接省掉。
+    const needsWrite =
+      !existing ||
+      existing.name !== record.name ||
+      (existing.x25519 ?? "") !== record.x25519 ||
+      (existing.xsig ?? "") !== record.xsig ||
+      Number(existing.protocol ?? 0) !== record.protocol ||
+      existing.virtual_ip !== record.virtual_ip ||
+      existing.nat_type !== record.nat_type ||
+      existing.tls_fp !== record.tls_fp ||
+      existing.advertise !== record.advertise ||
+      existing.candidates !== record.candidates;
+
+    if (needsWrite) {
+      try {
+        this.putNode(record);
+      } catch (e) {
+        // virtual_ip 有 UNIQUE 约束：并发下两个节点同时算到同一地址的概率极低，但一旦发生要让调用方重试
+        return err(409, "virtual_ip_taken", `地址 ${virtualIp} 刚被占用，重试一次：${e instanceof Error ? e.message : String(e)}`);
+      }
     }
 
     // 判据走 liveness：纯长连接节点不写 last_seen，只看它会让"注册一次就广播
     // 一次 peer_online"变成常态，也会让下面的成员快照把在线节点标成离线。
-    const idx = this.socketIndex();
     const wasOnline = existing !== null && this.livenessWith(existing, now, idx).online;
-    const moved = existing !== null && existing.candidates !== record.candidates;
+    const moved =
+      existing !== null &&
+      JSON.stringify(prevCandidates) !== JSON.stringify(effectiveCandidates);
     // announce：客户端主动要求"这次也算上线一次"，覆盖「在线 + 候选没变」
     // 这种服务端看不出来、但对端确实需要知道的情况（见上面 announce 的说明）。
     // 走 announceOnline：真上线 / 显式 announce 不节流，单纯「候选变了」按间隔节流。
-    if ((!wasOnline || moved || announce) && safeParseArray(record.candidates).length > 0) {
-      this.announceOnline(record, now, !wasOnline || announce);
+    const identityChanged =
+      !existing ||
+      existing.name !== record.name ||
+      existing.virtual_ip !== record.virtual_ip ||
+      (existing.x25519 ?? "") !== record.x25519 ||
+      (existing.xsig ?? "") !== record.xsig;
+    if ((identityChanged || !wasOnline || moved || announce) && effectiveCandidates.length > 0) {
+      const sent = this.announceOnline(record, now, identityChanged || !wasOnline || announce, identityChanged);
+      // 地址真的变了才推新候选；被节流掉就等下一次，对端拨号时仍会从匹配里拿到最新的
+      if (sent && moved) this.announceCandidates(record, effectiveCandidates);
     }
 
     // 成员快照：这里曾经直接用 publicNode 的 last_seen 判据，强制长连接模式下
@@ -3966,63 +4120,6 @@ export class NetworkRoom {
     return json({ ok: true, ...done.reply });
   }
 
-  async handleEvents(request) {
-    this.sweep();
-    const network = this.net();
-    if (!network) return err(503, "room_unavailable", "这个 DO 还没有网络上下文");
-
-    const url = new URL(request.url);
-    const nodeId = (url.searchParams.get("node_id") ?? "").toLowerCase();
-    if (!/^[0-9a-f]{32}$/.test(nodeId)) {
-      return err(400, "invalid_node_id", "node_id 必须是 32 位十六进制");
-    }
-    const since = Math.max(0, Number(url.searchParams.get("since") ?? 0) || 0);
-
-    const now = Date.now();
-    const node = this.getNode(nodeId);
-    if (!node) return err(404, "unknown_node", "先 register 再拉事件");
-
-    // GET 没有请求体：把参与签名的查询参数拼成同样结构再算摘要
-    const signedBody = {
-      node_id: nodeId,
-      since,
-      ts: Number(url.searchParams.get("ts")),
-      nonce: url.searchParams.get("nonce"),
-    };
-    const bad = await this.verifyReq({
-      op: "events",
-      body: { ...signedBody, sig: url.searchParams.get("sig") },
-      pubkey: node.pubkey,
-      now,
-      trackReplay: false,
-    });
-    if (bad) return err(403, "bad_signature", bad);
-
-    // 签名用的是客户端发来的 since，校验通过后再钳制：换引擎后旧游标会大于
-    // 当前最大 seq，不钳制的话客户端会一直拿到空列表（只能靠重启自愈）。
-    const from = this.clampSince(since);
-
-    const wasOffline = now - node.last_seen > OFFLINE_MS;
-    if (now - node.last_seen >= HEARTBEAT_MS) this.touchNode(nodeId, now);
-
-    const minCreatedAt = from === 0 ? now - 30_000 : 0;
-    const rows = this.pullEvents(nodeId, from, MAX_EVENTS, minCreatedAt);
-    const cursor = rows.length > 0 ? rows[rows.length - 1].id : from;
-
-    if (wasOffline && safeParseArray(node.candidates).length > 0) {
-      // 这里也走节流：轮询节点每次唤醒都写一次 last_seen，写库一旦异常，
-      // `wasOffline` 会一直为真，于是每次拉事件都广播 + 写一行 events。
-      // 真上线在 150 秒阈值上本来就超过节流间隔，节流对正常路径没有影响。
-      this.announceOnline({ ...node, last_seen: now }, now, false);
-    }
-
-    return json({
-      ok: true,
-      cursor,
-      events: rows.map((r) => ({ seq: r.id, type: r.type, ...safeParse(r.payload) })),
-      server_ms: now,
-    });
-  }
 
   async handleLeave(request) {
     this.sweep();
@@ -4133,10 +4230,13 @@ export class NetworkRoom {
 
     // 同一 node 只留一条 socket：旧连接以 4000 关掉。
     // 客户端必须按「连接代次」处理这条码，否则自己的重连会被这条 4000 误停（§5.2）。
-    const existing = this.socketIndex().get(nodeId);
-    if (existing) {
+    for (const old of this.state.getWebSockets?.() ?? []) {
+      if (this.attachment(old).node !== nodeId) continue;
+      // 半开的旧连接（客户端换了网络）关闭握手完不成，会一直留在列表里：
+      // 先打标记，免得之后按旧候选撮合、或把事件推进黑洞
+      this.updateAttachment(old, { superseded: true });
       try {
-        existing.close(WS_CLOSE_SUPERSEDED, "superseded");
+        old.close(WS_CLOSE_SUPERSEDED, "superseded");
       } catch {
         // 半开的 socket 关不掉是常态，不影响新连接
       }
@@ -4231,6 +4331,7 @@ export class NetworkRoom {
 
       if (m.t === "connect") return this.onConnectMsg(ws, nodeId, m);
       if (m.t === "resume") return this.onResumeMsg(ws, nodeId, m);
+      if (m.t === "update") return this.onUpdateMsg(ws, nodeId, m);
       if (m.t === "leave") {
         // 主动下线：不留 last_seen 宽限，直接当离线，并立刻告诉声明的对端
         const node = this.getNode(nodeId);
@@ -4250,6 +4351,11 @@ export class NetworkRoom {
   onConnectMsg(ws, nodeId, m) {
     const req = m.req ?? null;
     const target = String(m.target ?? "").toLowerCase();
+    // 按需 STUN 后的新地址随撮合一起带上，省掉一次 HTTP register
+    const parsed = Array.isArray(m.candidates) ? parseCandidates(m.candidates, null) : null;
+    if (parsed && parsed.candidates.length > 0) {
+      this.updateAttachment(ws, { candidates: parsed.candidates });
+    }
     const r = this.matchmake(nodeId, target);
     if (!r.ok) return this.send(ws, { t: "error", req, error: r.error, detail: r.detail });
     // 与 throw 一致：载荷里的 t（打洞时间）在 WS 侧叫 punch_at，不覆盖消息类型
@@ -4261,6 +4367,38 @@ export class NetworkRoom {
     const since = Math.max(0, Number(m.since ?? 0) || 0);
     const cursor = this.replay(ws, nodeId, since);
     this.send(ws, { t: "resume_ok", cursor });
+  }
+
+  /**
+   * 客户端主动更新候选（按需 STUN 之后映射变了、v6 临时地址轮换）。
+   *
+   * 只写 attachment、不碰 SQLite；再按节流给在线对端推 `punch_info`，
+   * 让它们立刻改用它。空名单不覆盖——宁可继续用旧的，也不要因为一次探测失败
+   * 把可用地址清空。
+   */
+  onUpdateMsg(ws, nodeId, m) {
+    const parsed = parseCandidates(m.candidates, null);
+    if (parsed === null) {
+      return this.send(ws, { t: "error", error: "invalid_candidates" });
+    }
+    const candidates = parsed.candidates;
+    if (candidates.length === 0) return;
+
+    const att = this.attachment(ws);
+    const prev = Array.isArray(att.candidates) ? att.candidates : [];
+    // 没变就什么都不做（客户端可能周期性重报同一批地址）
+    if (JSON.stringify(prev) === JSON.stringify(candidates)) return;
+    this.updateAttachment(ws, { candidates });
+
+    // 1 秒防抖：挡住「一个客户端每秒刷十次 update」。与 peer_online 的
+    // ONLINE_ANNOUNCE_MS 分开算——刚注册过的节点 60 秒内不能广播，
+    // 但换了地址必须让对端马上知道。
+    const now = Date.now();
+    const last = this.candidatePushedAt.get(nodeId) ?? 0;
+    if (now - last < 1000) return;
+    this.candidatePushedAt.set(nodeId, now);
+    const node = this.getNode(nodeId);
+    if (node) this.announceCandidates(node, candidates);
   }
 
   async webSocketClose(ws, code, reason) {
@@ -4294,6 +4432,22 @@ export class NetworkRoom {
 
       // 其余情况写一次 last_seen，给轮询侧留一个离线宽限
       this.touchNode(nodeId, Date.now());
+
+      // 把 attachment 里的候选落回表：节点下线之后没有 socket 可读，
+      // matchmake 只能看这一列，不落回去别人就会一直按旧地址打空炮。
+      const att = this.attachment(ws);
+      if (Array.isArray(att.candidates) && att.candidates.length > 0) {
+        const dbCands = safeParseArray(node.candidates);
+        if (JSON.stringify(dbCands) !== JSON.stringify(att.candidates)) {
+          this.sql.exec(
+            "UPDATE nodes SET candidates = ?, candidates_at = ? WHERE node_id = ?",
+            JSON.stringify(att.candidates),
+            Date.now(),
+            nodeId,
+          );
+        }
+      }
+
       this.announceOffline(nodeId, node.name, ws);
     } catch (e) {
       console.warn(`[room] WS 关闭处理异常: ${e instanceof Error ? e.message : String(e)}`);
@@ -4342,12 +4496,57 @@ export class NetworkRoom {
     }
   }
 
+  /** 只改 attachment 里的若干字段（候选、能力位），不碰 SQLite。 */
+  updateAttachment(ws, patch) {
+    const next = { ...this.attachment(ws), ...patch };
+    try {
+      ws.serializeAttachment(next);
+    } catch (e) {
+      console.warn(`[room] 更新 attachment 失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  /**
+   * 一个节点的候选地址。
+   *
+   * **优先读 WS attachment**：有长连接的节点把候选放在 socket 上，稳态下地址不变就
+   * 不产生任何 SQLite 写。没有 socket（或老客户端没发过 update）时才回落到表里的列。
+   */
+  candidatesOf(nodeId, node, idx = null) {
+    const ws = (idx ?? this.socketIndex()).get(nodeId);
+    if (ws) {
+      const a = this.attachment(ws);
+      if (Array.isArray(a.candidates)) return a.candidates;
+    }
+    return safeParseArray(node?.candidates);
+  }
+
+  /** 把一批新候选推给所有在线 socket（唤醒用，不落库）。 */
+  announceCandidates(node, candidates) {
+    const nodeId = typeof node === "string" ? node : node.node_id;
+    const msg = {
+      t: "punch_info",
+      from: nodeId,
+      name: typeof node === "string" ? "" : (node.name ?? ""),
+      // 客户端靠这两个字段更新目录；不给的话它只能拿 node_id 去猜虚拟地址，
+      // 而服务端分配用了加盐探测，猜错就把候选更新丢到另一个地址上
+      virtual_ip: typeof node === "string" ? "" : (node.virtual_ip ?? ""),
+      x25519: typeof node === "string" ? "" : (node.x25519 ?? ""),
+      candidates,
+    };
+    for (const ws of this.state.getWebSockets?.() ?? []) {
+      const a = this.attachment(ws);
+      if (!a.node || a.node === nodeId || this.isLazy(ws)) continue;
+      this.deliver(ws, msg);
+    }
+  }
+
   /** node_id → socket。n ≤ 256，遍历足够，没必要再维护一份可能过期的索引。 */
   socketIndex() {
     const idx = new Map();
     for (const ws of this.state.getWebSockets?.() ?? []) {
       const a = this.attachment(ws);
-      if (a?.node) idx.set(a.node, ws);
+      if (a?.node && !a.superseded) idx.set(a.node, ws);
     }
     return idx;
   }

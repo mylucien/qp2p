@@ -1037,7 +1037,7 @@ class MainActivity : Activity() {
             mtu = prefs.getInt(AppConfig.KEY_MTU, AppConfig.MTU_DEFAULT),
             bindPort = prefs.getInt(AppConfig.KEY_BIND_PORT, 0),
             upnp = prefs.getBoolean(AppConfig.KEY_UPNP, true),
-            transport = prefs.getString(AppConfig.KEY_TRANSPORT, "auto").orEmpty(),
+            psk = Secrets.get(this, AppConfig.KEY_PSK),
             stun = prefs.getString(AppConfig.KEY_STUN, "").orEmpty(),
             lanEnabled = prefs.getBoolean(AppConfig.KEY_LAN_ENABLED, false),
             lanTargets = prefs.getString(AppConfig.KEY_LAN_TARGETS, "").orEmpty(),

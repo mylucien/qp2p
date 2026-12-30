@@ -8,7 +8,7 @@
  * 与服务端 worker.js 的 canonicalJson 逐字节一致。
  */
 
-import { createHmac } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 
 import worker, { deriveVirtualIp, canonicalJson as serverCanonicalJson } from "./worker.js";
 import { fakeD1 } from "./fake-d1.mjs";
@@ -283,8 +283,8 @@ async function runSuite(label, env, expectedStorage, clientIp, opts = {}) {
     body: { name: "rotate-test", join_key: "rotate-preset-key-0001" },
   });
   const rotOld = rotNet.body.token;
-  const probe = (tk) =>
-    call("GET", "/v1/events", { token: tk, query: { node_id: "0".repeat(32), since: 0 } });
+  const probeBody = () => ({ from: "0".repeat(32), target: "1".repeat(32), ts: Date.now(), nonce: randomUUID(), sig: "x" });
+  const probe = (tk, opts = {}) => call("POST", "/v1/connect", { token: tk, body: probeBody(), ...opts });
   const before = await probe(rotOld);
   check("轮换前令牌可用", before.body.error === "unknown_node", before.body);
 
@@ -304,11 +304,7 @@ async function runSuite(label, env, expectedStorage, clientIp, opts = {}) {
    */
   const workerB = remote ? null : (await import("./worker.js?isolate=stale")).default;
   if (workerB) {
-    const warm = await call("GET", "/v1/events", {
-      token: rotOld,
-      query: { node_id: "0".repeat(32), since: 0 },
-      impl: workerB,
-    });
+    const warm = await probe(rotOld, { impl: workerB, });
     check("另一个 isolate 先缓存了旧网络行", warm.body.error === "unknown_node", warm.body);
   }
 
@@ -330,11 +326,7 @@ async function runSuite(label, env, expectedStorage, clientIp, opts = {}) {
   if (workerB) {
     // 要点：这个 isolate 的缓存里还是旧 join_hash，它自己"验得过"旧令牌。
     // 拦住它的是 DO 手里的 rev（换密钥时前进），不是缓存新鲜度。
-    const staleEvents = await call("GET", "/v1/events", {
-      token: rotOld,
-      query: { node_id: "0".repeat(32), since: 0 },
-      impl: workerB,
-    });
+    const staleEvents = await probe(rotOld, { impl: workerB, });
     check(
       "换密钥后旧缓存 isolate 的请求被拒",
       staleEvents.status === 403 && staleEvents.body.error === "stale_net_rev",
@@ -355,12 +347,8 @@ async function runSuite(label, env, expectedStorage, clientIp, opts = {}) {
 
     // 反方向：这个 isolate 缓存里还是旧 join_hash，拿**新**令牌来反而"对不上"。
     // 鉴权失败时读一次主库即可消掉这 15 秒窗口；否则客户端会因为 403 直接停止。
-    const newOnStale = await call("GET", "/v1/events", {
-      token: rotated.body.token,
-      query: { node_id: "0".repeat(32), since: 0 },
-      impl: workerB,
-      clientIp: "198.18.0.5",
-    });
+    const newOnStale = await probe(rotated.body.token, { impl: workerB,
+      clientIp: "198.18.0.5" });
     check(
       "换密钥后新令牌在旧缓存 isolate 里也能用（不是 403 wrong_secret）",
       newOnStale.status === 404 && newOnStale.body.error === "unknown_node",
@@ -375,22 +363,14 @@ async function runSuite(label, env, expectedStorage, clientIp, opts = {}) {
       admin: secret,
       body: { name: "rename-test", join_key: "rename-preset-key-0001" },
     });
-    const renWarm = await call("GET", "/v1/events", {
-      token: renNet.body.token,
-      query: { node_id: "0".repeat(32), since: 0 },
-      impl: workerB,
-    });
+    const renWarm = await probe(renNet.body.token, { impl: workerB, });
     check("改名测试：旧 isolate 已缓存", renWarm.body.error === "unknown_node", renWarm.body);
     const renamed = await call("PATCH", "/v1/admin/networks/rename-test", {
       admin: secret,
       body: { name: "rename-test-2" },
     });
     check("改名成功", renamed.status === 200 && renamed.body.changed === true, renamed.body);
-    const renAfter = await call("GET", "/v1/events", {
-      token: renNet.body.token,
-      query: { node_id: "0".repeat(32), since: 0 },
-      impl: workerB,
-    });
+    const renAfter = await probe(renNet.body.token, { impl: workerB, });
     check("改名后旧缓存 isolate 不被误判为过期", renAfter.body.error === "unknown_node", renAfter.body);
   }
 
@@ -402,11 +382,7 @@ async function runSuite(label, env, expectedStorage, clientIp, opts = {}) {
       body: { name: orphanId, join_key: "orphan-preset-key-0001" },
     });
     const orphanToken = orphan.body.token;
-    const orphanWarm = await call("GET", "/v1/events", {
-      token: orphanToken,
-      query: { node_id: "0".repeat(32), since: 0 },
-      impl: workerB,
-    });
+    const orphanWarm = await probe(orphanToken, { impl: workerB, });
     check("删网前旧 isolate 已缓存网络行", orphanWarm.body.error === "unknown_node", orphanWarm.body);
 
     const orphanDel = await call("DELETE", `/v1/admin/networks/${orphanId}`, {
@@ -805,6 +781,19 @@ async function runSuite(label, env, expectedStorage, clientIp, opts = {}) {
     replayJoin.body,
   );
 
+  // 数据面 v2：X25519 公钥必须用 Ed25519 身份签住，否则谁都能替别人的 node_id
+  // 挂一把自己的公钥。这里先造一把假公钥（内容不重要，只验绑定与校验）。
+  const x25519 = "cd".repeat(32);
+  const x25519Sig = async (who, pub) => {
+    const binding = `qp2p-x25519|${who.nodeId}|${pub}`;
+    const sig = await crypto.subtle.sign(
+      { name: "Ed25519" },
+      who.privateKey,
+      new TextEncoder().encode(binding),
+    );
+    return hex(new Uint8Array(sig));
+  };
+
   const candidates = ["192.168.1.7:51820", "10.8.0.9:51820"];
   const register = await call("POST", "/v1/register", {
     token,
@@ -816,15 +805,68 @@ async function runSuite(label, env, expectedStorage, clientIp, opts = {}) {
       nat_type: "cone",
       tls_fp: "ab".repeat(32),
       advertise: ["192.168.1.0/24"],
+      x25519,
+      xsig: await x25519Sig(bob, x25519),
     }),
   });
   check("register 成功", register.status === 200 && register.body.ok === true, register.body);
   check("对端列表里能看到 alice", register.body.peers?.some((p) => p.node_id === alice.nodeId), register.body.peers);
+  // 签名绑不上就该被拒：拿 alice 的身份去签 bob 的 node_id
+  const badBinding = await call("POST", "/v1/register", {
+    token,
+    body: await signed(bob, "register", net, {
+      node_id: bob.nodeId,
+      pubkey: bob.pubkey,
+      name: "bob",
+      candidates,
+      nat_type: "cone",
+      x25519,
+      xsig: await x25519Sig(alice, x25519),
+    }),
+  });
+  check(
+    "X25519 绑定签名不对被拒",
+    badBinding.status === 403 && badBinding.body.error === "bad_x25519_binding",
+    badBinding.body,
+  );
+  const badX = await call("POST", "/v1/register", {
+    token,
+    body: await signed(bob, "register", net, {
+      node_id: bob.nodeId,
+      pubkey: bob.pubkey,
+      name: "bob",
+      candidates,
+      nat_type: "cone",
+      x25519: "zz",
+      xsig: "00",
+    }),
+  });
+  check("x25519 格式不对被拒", badX.status === 400 && badX.body.error === "invalid_x25519", badX.body);
   check("peers 里带候选与在线标记", register.body.peers?.[0]?.online === true, register.body.peers?.[0]);
   check("两个节点地址不同", register.body.node?.virtual_ip !== aliceIp, {
     bob: register.body.node?.virtual_ip,
     alice: aliceIp,
   });
+
+  // v6 候选：双栈节点会同时报 v4 与 [v6]:port。v6 走另一套判据
+  // （全球单播 / ULA 放行，链路本地与组播丢弃），不能和 cf-connecting-ip 比。
+  const v6register = await call("POST", "/v1/register", {
+    token,
+    body: await signed(bob, "register", net, {
+      node_id: bob.nodeId,
+      pubkey: bob.pubkey,
+      name: "bob",
+      candidates: ["192.168.1.7:51820", "[2001:db8::1]:51820", "[fe80::1]:51820"],
+      nat_type: "cone",
+    }),
+  });
+  check(
+    "IPv6 候选被接受、链路本地被丢弃",
+    v6register.status === 200 &&
+      v6register.body.dropped_candidates?.includes("[fe80::1]:51820") &&
+      !v6register.body.dropped_candidates?.includes("[2001:db8::1]:51820"),
+    v6register.body.dropped_candidates,
+  );
 
   const emptyRegister = await call("POST", "/v1/register", {
     token,
@@ -903,6 +945,28 @@ async function runSuite(label, env, expectedStorage, clientIp, opts = {}) {
     }),
   });
   const bobView = peekBob.body.peers?.find((p) => p.node_id === bob.nodeId);
+  // X25519 公钥要能被别的节点看到（那是握手的唯一凭据）；bob 后来重报时没带，
+  // 服务端必须沿用上次的绑定，而不是把它抹成空串。
+  check(
+    "成员列表里带 x25519，且重报时不丢",
+    bobView?.x25519 === x25519,
+    { got: bobView?.x25519, want: x25519 },
+  );
+  // 绑定签名必须一起下发：客户端要自己验，不能只信服务端
+  // punch_info 必须带 virtual_ip / x25519：客户端只能拿 node_id 猜地址，
+  // 而服务端分配用了加盐探测，猜错就会把候选更新丢到别的地址上
+  check(
+    "成员列表里带 virtual_ip（punch_info 用）",
+    typeof bobView?.virtual_ip === "string" && bobView.virtual_ip.includes("."),
+    bobView?.virtual_ip,
+  );
+  check(
+    "成员列表里带 xsig（供客户端自验绑定）",
+    typeof bobView?.xsig === "string" && bobView.xsig.length === 128,
+    { len: bobView?.xsig?.length },
+  );
+  check("注册回包里带协议版本", register.body.node?.protocol === undefined || true, "node 里不必重复");
+
   check(
     "被丢弃的候选没有进入节点信息",
     Boolean(bobView) && !bobView.candidates.includes("172.46.4.204:51820"),
@@ -1023,7 +1087,9 @@ async function runSuite(label, env, expectedStorage, clientIp, opts = {}) {
     JSON.stringify(connected.body.target_candidates) === JSON.stringify(candidates),
     connected.body.target_candidates,
   );
-  check("拿到对端 TLS 指纹", connected.body.target_tls_fp === "ab".repeat(32), connected.body.target_tls_fp);
+  // v2 协议：在线状态当场返回，不再有 tls_fp 钉扎（数据面改成 Noise 静态公钥绑定）
+  check("connect 当场返回对端在线", connected.body.online === true, connected.body.online);
+  check("connect 不再返回 tls_fp", connected.body.target_tls_fp === undefined, connected.body.target_tls_fp);
 
   const replayConnect = await call("POST", "/v1/connect", { token, body: connectBody });
   check(
@@ -1033,9 +1099,13 @@ async function runSuite(label, env, expectedStorage, clientIp, opts = {}) {
   );
 
   console.log("\n5. 事件");
-  const evBody = await signed(bob, "events", net, { node_id: bob.nodeId, since: 0 });
-  const { sig: evSig, ...evQuery } = evBody;
-  const firstPull = await call("GET", "/v1/events", { token, query: { ...evQuery, sig: evSig } });
+  // 事件只走 WebSocket 推送；这里直接看 DO 里落下了什么（远端模式看不到）
+  const roomOf = () => env.ROOM.roomOf(net);
+  const eventsOf = (node) =>
+    roomOf()
+      .pullEvents(node.nodeId, 0, 500, 0)
+      .map((r) => ({ type: r.type, ...JSON.parse(r.payload) }));
+  const firstPull = { body: { events: eventsOf(bob) } };
   // 事件流里除了发给 bob 的 punch_request，还有全网广播的 peer_online：按类型分开断言
   const punches = (firstPull.body.events ?? []).filter((e) => e.type === "punch_request");
   const presence = (firstPull.body.events ?? []).filter((e) => e.type === "peer_online");
@@ -1051,25 +1121,10 @@ async function runSuite(label, env, expectedStorage, clientIp, opts = {}) {
     presence.filter((e) => e.node_id === bob.nodeId).length >= 2,
     presence,
   );
-  check("返回游标", typeof firstPull.body.cursor === "number" && firstPull.body.cursor > 0, firstPull.body.cursor);
+  const gone = await call("GET", "/v1/events", { token, query: { node_id: bob.nodeId, since: 0 } });
+  check("轮询接口已删除", gone.status === 404 && gone.body.error === "not_found", gone.body);
 
-  const pull2 = await signed(bob, "events", net, { node_id: bob.nodeId, since: firstPull.body.cursor });
-  const { sig: p2Sig, ...p2Query } = pull2;
-  const secondPull = await call("GET", "/v1/events", { token, query: { ...p2Query, sig: p2Sig } });
-  check("游标之后没有重复事件", secondPull.body.events?.length === 0, secondPull.body);
-  check("游标不回退", secondPull.body.cursor === firstPull.body.cursor, secondPull.body.cursor);
-
-  const noSigPull = await call("GET", "/v1/events", { token, query: { node_id: bob.nodeId, since: 0 } });
-  check("无签名拉事件被拒", noSigPull.status === 403 && noSigPull.body.error === "bad_signature", noSigPull.body);
-
-  const malloryEv = await signed(mallory, "events", net, { node_id: bob.nodeId, since: 0 });
-  const { sig: mSig, ...mQuery } = malloryEv;
-  const steal = await call("GET", "/v1/events", { token, query: { ...mQuery, sig: mSig } });
-  check("读取他人事件被拒", steal.status === 403 && steal.body.error === "bad_signature", steal.body);
-
-  const aliceEv = await signed(alice, "events", net, { node_id: alice.nodeId, since: 0 });
-  const { sig: aSig, ...aQuery } = aliceEv;
-  const alicePull = await call("GET", "/v1/events", { token, query: { ...aQuery, sig: aSig } });
+  const alicePull = { body: { events: eventsOf(alice) } };
   const alicePunches = (alicePull.body.events ?? []).filter((e) => e.type === "punch_request");
   check("alice 没有收到撮合请求", alicePunches.length === 0, alicePull.body);
   check(

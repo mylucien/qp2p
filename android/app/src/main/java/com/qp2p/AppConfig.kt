@@ -26,7 +26,8 @@ object AppConfig {
     const val KEY_MTU = "mtu"
     const val KEY_BIND_PORT = "bind_port"
     const val KEY_UPNP = "upnp"
-    const val KEY_TRANSPORT = "signal_transport"
+    /** 可选通行口令（秘密，经 Secrets 加密存盘） */
+    const val KEY_PSK = "psk"
     const val KEY_STUN = "stun"
     const val KEY_LAN_TARGETS = "lan_targets"
     const val KEY_LAN_ENABLED = "lan_enabled"
@@ -42,7 +43,7 @@ object AppConfig {
         mtu: Int = MTU_DEFAULT,
         bindPort: Int = 0,
         upnp: Boolean = true,
-        transport: String = "auto",
+        psk: String = "",
         stun: String = "",
         lanEnabled: Boolean = false,
         lanTargets: String = "",
@@ -61,7 +62,8 @@ object AppConfig {
         // 保持在线就传 0，内核按"永不休眠"处理
         json.put("idle_secs", if (keepOnline) 0 else idleMinutes * 60)
         json.put("upnp", upnp)
-        json.put("signal_transport", transport)
+        // 口令留空就不传：内核按"纯 Noise"处理
+        if (psk.isNotEmpty()) json.put("psk", psk)
         // 留空就用内核的默认 STUN 列表，别把空数组传下去覆盖掉
         val stunList = lines(stun)
         if (stunList.isNotEmpty()) json.put("stun", JSONArray(stunList))
@@ -133,7 +135,7 @@ object AppConfig {
             mtu = prefs.getInt(KEY_MTU, MTU_DEFAULT),
             bindPort = prefs.getInt(KEY_BIND_PORT, 0),
             upnp = prefs.getBoolean(KEY_UPNP, true),
-            transport = prefs.getString(KEY_TRANSPORT, "auto").orEmpty(),
+            psk = Secrets.get(context, KEY_PSK),
             stun = prefs.getString(KEY_STUN, "").orEmpty(),
             lanEnabled = prefs.getBoolean(KEY_LAN_ENABLED, false),
             lanTargets = prefs.getString(KEY_LAN_TARGETS, "").orEmpty(),

@@ -133,19 +133,10 @@ async function joinNet(env, token, net, node, name, candidates) {
   return call(env, "POST", "/v1/join", { token, body });
 }
 
-async function getEvents(env, token, net, node, since) {
-  const ts = Date.now();
-  const nonce = randomNonce();
-  const body = { node_id: node.nodeId, since, ts, nonce };
-  const sig = await sign(node, "events", net.id, body);
-  const qs = new URLSearchParams({
-    node_id: node.nodeId,
-    since: String(since),
-    ts: String(ts),
-    nonce,
-    sig,
-  });
-  return call(env, "GET", `/v1/events?${qs}`, { token });
+/** 一个只过令牌、过不了节点校验的请求：用来探测 Worker 层行为。 */
+function probe(env, token) {
+  const body = { from: "0".repeat(32), target: "1".repeat(32), ts: Date.now(), nonce: randomNonce(), sig: "x" };
+  return call(env, "POST", "/v1/connect", { token, body });
 }
 
 async function httpLeave(env, token, net, node) {
@@ -228,16 +219,8 @@ async function run() {
   console.log("\n② 旧游标（大于当前最大 seq）自动归零");
   const maxSeq = room.maxSeq();
   const big = maxSeq + 50_000;
-  const clamped = await getEvents(env, token, net, alice, big);
-  check(
-    "带旧游标请求仍能拿到事件",
-    clamped.status === 200 && clamped.body.events.length > 0,
-    clamped.body,
-  );
-  check("返回的 cursor 已经回到真实范围", clamped.body.cursor <= maxSeq, {
-    cursor: clamped.body.cursor,
-    maxSeq,
-  });
+  const clamped = room.clampSince(big);
+  check("超出范围的旧游标被钳回真实范围", clamped <= maxSeq, { clamped, maxSeq });
   delete env.STALE_MS; // 别影响后面的用例
 
   const resumeSock = await openWs(env, token, carol, net);
@@ -389,7 +372,6 @@ async function run() {
 
   // ---------------------------------------------------------------- ⑧ 503 语义
   console.log("\n⑧ DO 不可用统一返回 503 room_unavailable");
-  const evQs = `/v1/events?node_id=${alice.nodeId}&since=0&ts=1&nonce=x`;
   const envThrow = { ADMIN_SECRET: ADMIN, DB: env.DB };
   envThrow.ROOM = {
     idFromName: (n) => ({ name: String(n) }),
@@ -399,7 +381,7 @@ async function run() {
       },
     }),
   };
-  const boom = await call(envThrow, "GET", evQs, { token });
+  const boom = await probe(envThrow, token);
   check(
     "DO 抛异常 → 503 room_unavailable",
     boom.status === 503 && boom.body?.error === "room_unavailable",
@@ -410,7 +392,7 @@ async function run() {
     idFromName: (n) => ({ name: String(n) }),
     get: () => ({ fetch: async () => new Response("overloaded", { status: 503 }) }),
   };
-  const busy = await call(env503, "GET", evQs, { token });
+  const busy = await probe(env503, token);
   check("DO 自己返回 503 也保持 503", busy.status === 503, busy);
 
   // ---------------------------------------------------------------- ③ 换密钥踢连接
@@ -443,8 +425,8 @@ async function run() {
   const fresh = await openWs(env, token, alice, net); // 握手一次，通读网络行
   fresh.webSocket.clear();
   d1Sql.length = 0;
-  await getEvents(env, token, net, alice, 0);
-  await getEvents(env, token, net, alice, 0);
+  await probe(env, token);
+  await probe(env, token);
   const netReads = d1Sql.filter((s) => /FROM networks/i.test(s)).length;
   check("连续两次请求只读一次 networks（15 秒缓存）", netReads <= 1, { netReads, sql: d1Sql });
 }

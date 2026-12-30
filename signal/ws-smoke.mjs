@@ -278,8 +278,11 @@ async function run() {
   await room.webSocketMessage(serverA2, JSON.stringify({ t: "connect", req: 7, target: bob.nodeId }));
   const ok = sockA2.last();
   check("connect_ok 回显 req", ok?.t === "connect_ok" && ok?.req === 7, ok);
-  check("connect_ok 带候选与指纹", Array.isArray(ok?.target_candidates) && !!ok?.target_tls_fp, ok);
-  check("connect_ok 用 punch_at 承载打洞时间", typeof ok?.punch_at === "number" && ok.t === "connect_ok", ok);
+  check("connect_ok 带候选", Array.isArray(ok?.target_candidates), ok);
+  // v2：在线状态当场返回；tls_fp 钉扎与 t=now+500 同步起打洞都已移除
+  check("connect_ok 当场返回在线状态", ok?.online === true, ok);
+  check("connect_ok 不再有 punch_at", ok?.punch_at === undefined, ok);
+  check("connect_ok 不再有 tls_fp", ok?.target_tls_fp === undefined, ok);
   const punch = sockB.of("event").find((e) => e.type === "punch_request");
   check("bob 直接收到 punch_request（不落库等下一次拉取）", !!punch && punch.from === alice.nodeId, punch);
   check("punch_request 带 seq", typeof punch?.seq === "number" && punch.seq > 0, punch?.seq);
@@ -288,6 +291,23 @@ async function run() {
   await room.webSocketMessage(serverA2, JSON.stringify({ t: "connect", req: 8, target: alice.nodeId }));
   const selfErr = sockA2.last();
   check("连自己 → error", selfErr?.t === "error" && selfErr?.error === "self_connect", selfErr);
+
+  console.log("\n5.5 update 更新候选");
+  sockB.clear();
+  const newCands = ["10.78.0.9:6001", "10.78.0.9:6002"];
+  await room.webSocketMessage(serverA2, JSON.stringify({ t: "update", candidates: newCands }));
+  const info = sockB.last();
+  check("对端收到 punch_info", info?.t === "punch_info" && info?.from === alice.nodeId, info);
+  check("punch_info 带新候选", JSON.stringify(info?.candidates) === JSON.stringify(newCands), info?.candidates);
+  check(
+    "候选写进 attachment（不落库）",
+    JSON.stringify(serverA2.deserializeAttachment().candidates) === JSON.stringify(newCands),
+    serverA2.deserializeAttachment().candidates,
+  );
+  // 空名单不该把已有候选清掉
+  sockB.clear();
+  await room.webSocketMessage(serverA2, JSON.stringify({ t: "update", candidates: [] }));
+  check("空候选不覆盖", JSON.stringify(serverA2.deserializeAttachment().candidates) === JSON.stringify(newCands), serverA2.deserializeAttachment().candidates);
 
   console.log("\n6. resume 补发");
   // 直接往 bob 写一条事件，再用 resume 拉

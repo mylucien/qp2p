@@ -81,12 +81,13 @@ pub(crate) fn form_values(state: &State) -> FormValues {
         token: net.map(|n| n.token.clone()).unwrap_or_default(),
         name: guard.config.node_name.clone(),
         ip: net.and_then(|n| n.virtual_ip.clone()).unwrap_or_default(),
-        mtu: guard.config.mtu.unwrap_or(1400),
+        mtu: guard.config.mtu.unwrap_or(1380),
         idle: guard.config.idle.unwrap_or(0),
     }
 }
 
 /// 表单 → 配置：校验、保存都复用 `save_config`，两条路径行为一致。
+#[allow(clippy::too_many_arguments)] // 表单字段一一对应，拆结构体反而绕
 pub(crate) fn apply_form(
     state: &State,
     worker: &str,
@@ -95,6 +96,7 @@ pub(crate) fn apply_form(
     ip: &str,
     mtu: u64,
     idle: u64,
+    psk: &str,
 ) -> Result<String> {
     let body = json!({
         "worker": worker,
@@ -103,6 +105,7 @@ pub(crate) fn apply_form(
         "ip": ip,
         "mtu": mtu,
         "idle": idle,
+        "psk": psk,
     });
     save_config(state, &body)
 }
@@ -213,6 +216,17 @@ fn save_config(state: &State, body: &Value) -> Result<String> {
         config.idle = if idle == 0 { None } else { Some(idle) };
     }
 
+    // 口令只在非空时更新：界面拿不到已保存的口令（只存派生后的密钥），
+    // 留空表示保持不变，免得每次点保存都把口令清掉。
+    if let Some(psk) = body.get("psk").and_then(Value::as_str) {
+        let psk = psk.trim();
+        if !psk.is_empty() {
+            let net = config.network.as_ref().context("先填加入令牌再设置口令")?;
+            let key = qp2p_core::wire::keys::psk_from_passphrase(psk, &net.id)?;
+            config.psk_key = Some(key.iter().map(|b| format!("{b:02x}")).collect());
+        }
+    }
+
     config
         .save(&guard.config_path)
         .map_err(|e| anyhow::anyhow!("保存配置失败：{e}"))?;
@@ -247,9 +261,9 @@ pub(crate) fn spawn_up(state: &State) -> Result<String> {
     if let Some(mtu) = guard.config.mtu {
         cmd.arg("--mtu").arg(mtu.to_string());
     }
-    if let Some(idle) = guard.config.idle {
-        cmd.arg("--idle").arg(idle.to_string());
-    }
+    // 始终传 --idle：配置里 None 表示 0（保持在线），不传的话 v2 会退回默认 120 秒
+    cmd.arg("--idle")
+        .arg(guard.config.idle.unwrap_or(0).to_string());
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

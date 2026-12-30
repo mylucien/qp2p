@@ -121,8 +121,21 @@ pub struct PeerInfo {
     pub virtual_ip: String,
     #[serde(default)]
     pub nat_type: String,
+    /// 对端的 Ed25519 身份公钥（hex 64）。用来验 X25519 的绑定签名。
+    #[serde(default)]
+    pub pubkey: String,
     #[serde(default)]
     pub tls_fp: String,
+    /// 数据面 v2 的 X25519 静态公钥（hex）。空 = 对端没有 v2 数据面。
+    #[serde(default)]
+    pub x25519: String,
+    /// 上面那把公钥的 Ed25519 绑定签名。客户端必须自己验：
+    /// 只信服务端的话，被攻破或恶意的服务端仍能塞给你一个假公钥做 MITM。
+    #[serde(default)]
+    pub xsig: String,
+    /// 对端声明的协议版本（0 = 老客户端没报）
+    #[serde(default)]
+    pub protocol: u16,
     #[serde(default)]
     pub candidates: Vec<String>,
     #[serde(default)]
@@ -218,14 +231,6 @@ impl Event {
             })
             .unwrap_or_default()
     }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct EventsReply {
-    #[serde(default)]
-    pub cursor: i64,
-    #[serde(default)]
-    pub events: Vec<Event>,
 }
 
 /// 管理面看到的一个网络（`qp2p nets`）。
@@ -458,6 +463,7 @@ impl SignalClient {
         nat_type: &str,
         virtual_ip: Option<std::net::Ipv4Addr>,
         announce: bool,
+        wire_key: Option<(&[u8; 32], &str)>,
     ) -> Result<RegisterReply> {
         let node_id = identity.node_id();
         let mut body = Map::new();
@@ -477,9 +483,20 @@ impl SignalClient {
         if let Some(ip) = virtual_ip {
             body.insert("virtual_ip".into(), Value::String(ip.to_string()));
         }
+        // 声明协议版本：对端据此判断能不能用 v2 数据面互通
+        body.insert(
+            "protocol".into(),
+            Value::from(crate::PROTOCOL_VERSION as u64),
+        );
         // 只在需要时带：服务端据此在候选没变时也广播一次 peer_online
         if announce {
             body.insert("announce".into(), Value::Bool(true));
+        }
+        // 数据面 v2 的 X25519 公钥 + 它的 Ed25519 绑定签名。
+        // 不带也能注册（老服务端 / 还没迁移完），只是这个节点没有 v2 数据面。
+        if let Some((pubkey, sig)) = wire_key {
+            body.insert("x25519".into(), Value::String(hex::encode(pubkey)));
+            body.insert("xsig".into(), Value::String(sig.to_string()));
         }
 
         let value = self
@@ -523,37 +540,6 @@ impl SignalClient {
             .post_signed("/v1/connect", "connect", identity, body)
             .await?;
         serde_json::from_value(value).context("服务端返回的撮合结果格式不对")
-    }
-
-    /// 拉取待处理事件（顺便当心跳）。
-    pub async fn events(&self, identity: &Identity, since: i64) -> Result<EventsReply> {
-        let ts = now_ms();
-        let nonce = random_nonce();
-        let node_id = identity.node_id().to_string();
-
-        let mut body = Map::new();
-        body.insert("node_id".into(), Value::String(node_id.clone()));
-        body.insert("since".into(), Value::from(since));
-        body.insert("ts".into(), Value::from(ts));
-        body.insert("nonce".into(), Value::String(nonce.clone()));
-
-        let digest = body_digest(&Value::Object(body)).context("事件请求无法规范化（内部错误）")?;
-        let message = signing_message("events", &self.network_id, ts, &nonce, &digest);
-        let sig = hex::encode(identity.sign(message.as_bytes()));
-
-        let url = format!(
-            "{}/v1/events?node_id={node_id}&since={since}&ts={ts}&nonce={nonce}&sig={sig}",
-            self.base
-        );
-        let res = self
-            .http
-            .get(&url)
-            .bearer_auth(&self.token)
-            .send()
-            .await
-            .with_context(|| format!("拉取事件失败：连不上 {}", self.base))?;
-        let value = self.read(res).await?;
-        serde_json::from_value(value).context("服务端返回的事件格式不对")
     }
 
     /// 生成 WebSocket 握手地址（`wss://…/v1/ws?…&sig=…`）。
@@ -955,6 +941,10 @@ mod tests {
             virtual_ip: "10.64.1.2".into(),
             nat_type: String::new(),
             tls_fp: String::new(),
+            pubkey: String::new(),
+            x25519: String::new(),
+            xsig: String::new(),
+            protocol: 2,
             candidates: vec!["203.0.113.7:51820".into(), "bogus".into()],
             last_seen: 0,
             online: true,

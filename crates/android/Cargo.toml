@@ -17,6 +17,7 @@ anyhow.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+hex.workspace = true
 jni = "0.21"
 tracing.workspace = true
 # 只为了把 core 里的 tracing 日志转进 logcat；关掉默认特性省体积
