@@ -76,6 +76,11 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 /// 从两个 socket 各来一次，同一份数据被处理两遍。
 fn bind_pair(bind: SocketAddr) -> Result<(UdpSocket, Option<UdpSocket>)> {
     let sock = std::net::UdpSocket::bind(bind).with_context(|| format!("绑定 UDP {bind} 失败"))?;
+    // Windows 默认会在收到 ICMP 端口不可达后把下一次 recv 变成 WSAECONNRESET
+    // （10054，日志里「远程主机强迫关闭了一个现有的连接」）。打洞本来就会往
+    // 多个候选/旧地址发包，必然收到 ICMP，必须关掉这个行为。
+    #[cfg(windows)]
+    disable_udp_connreset(&sock);
     sock.set_nonblocking(true).context("设置非阻塞失败")?;
     let local = sock.local_addr().context("读取本地 UDP 地址失败")?;
     let sock = UdpSocket::from_std(sock).context("注册到 tokio 失败")?;
@@ -106,6 +111,44 @@ fn bind_pair(bind: SocketAddr) -> Result<(UdpSocket, Option<UdpSocket>)> {
             tracing::info!("[wire] IPv6 socket 没建起来（{e:#}），只用 IPv4");
             Ok((sock, None))
         }
+    }
+}
+
+/// 关闭 Windows UDP socket 的「ICMP 端口不可达 → 下次 recv 返回 WSAECONNRESET」。
+#[cfg(windows)]
+fn disable_udp_connreset(sock: &std::net::UdpSocket) {
+    use std::os::windows::io::AsRawSocket;
+    // SIO_UDP_CONNRESET = _WSAIOW(IOC_VENDOR, 12)
+    const SIO_UDP_CONNRESET: u32 = 0x9800_000c;
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAIoctl(
+            s: usize,
+            code: u32,
+            in_buf: *const u8,
+            in_len: u32,
+            out_buf: *mut u8,
+            out_len: u32,
+            returned: *mut u32,
+            overlapped: *mut core::ffi::c_void,
+            completion: *mut core::ffi::c_void,
+        ) -> i32;
+    }
+    let disable: u32 = 0;
+    let mut returned: u32 = 0;
+    // SAFETY: 所有指针指向本栈帧内的有效内存，调用同步返回
+    unsafe {
+        WSAIoctl(
+            sock.as_raw_socket() as usize,
+            SIO_UDP_CONNRESET,
+            &disable as *const u32 as *const u8,
+            4,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
     }
 }
 

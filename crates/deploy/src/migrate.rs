@@ -69,6 +69,12 @@ pub const CHAIN: &[Step] = &[
         tag: "v9",
         new_sqlite_classes: &[],
     },
+    // v10：修 lazy 客户端收不到「离线→在线」的 peer_online（导致对端握手能应答
+    // 但回包无路由）。DO 内 announceOnline 逻辑变了，继续推进标签。
+    Step {
+        tag: "v10",
+        new_sqlite_classes: &[],
+    },
 ];
 
 /// 链条上最新的标签。

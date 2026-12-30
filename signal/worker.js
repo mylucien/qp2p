@@ -15,7 +15,7 @@
  *   只粘代码、不绑 DO 的话，所有业务接口都会返回 503 并提示缺 ROOM。
  */
 
-const VERSION = "2.8.15";
+const VERSION = "2.8.16";
 const TOKEN_PREFIX = "qp2p1_";
 
 const OFFLINE_MS = 150_000; // 超过这个时间没心跳视为离线
@@ -3664,7 +3664,7 @@ export class NetworkRoom {
    * 被节流也不会漏掉新地址：对端要拨号时会走 `/i/connect` 撮合，服务端每次都从
    * nodes 表读**最新** candidates 投给 `punch_request`，不依赖这条广播。
    */
-  announceOnline(node, now, force, identityChanged = false) {
+  announceOnline(node, now, force, broadcastAll = false) {
     const key = node.node_id;
     const gap = Number(this.env.ONLINE_ANNOUNCE_MS ?? ONLINE_ANNOUNCE_MS);
     const last = this.onlineAnnounced.get(key) ?? 0;
@@ -3672,9 +3672,11 @@ export class NetworkRoom {
     // 这张表只增不减会随节点数涨到上限（256），这里顺手做个简单的容量保护
     if (this.onlineAnnounced.size > 1024) this.onlineAnnounced.clear();
     this.onlineAnnounced.set(key, now);
-    // 身份变化（新成员、换公钥/地址/名字）所有人都要知道；单纯上下线或换候选，
-    // lazy 客户端撮合时当场就能拿到
-    this.emit(BROADCAST, "peer_online", publicNode(node, now), { presence: !identityChanged });
+    // lazy 客户端只在「节点第一次被看见 / 身份变了 / 从离线回到在线」时必须收到：
+    // 它靠这条事件拿到对端的公钥与虚拟地址，否则对端发来的握手虽能应答，回包却
+    // 找不到路由（会表现为握手反复建立、ping 不通）。已经在线节点的候选刷新可以
+    // 省掉：lazy 客户端要主动连谁时，撮合应答里会当场带上最新地址。
+    this.emit(BROADCAST, "peer_online", publicNode(node, now), { presence: !broadcastAll });
     return true;
   }
 
@@ -4056,7 +4058,10 @@ export class NetworkRoom {
       (existing.x25519 ?? "") !== record.x25519 ||
       (existing.xsig ?? "") !== record.xsig;
     if ((identityChanged || !wasOnline || moved || announce) && effectiveCandidates.length > 0) {
-      const sent = this.announceOnline(record, now, identityChanged || !wasOnline || announce, identityChanged);
+      // 身份变化与「离线→在线」必须发给所有连接（含 lazy）；只有已经在线、
+      // 身份没变时的候选刷新/显式 announce 才允许对 lazy 省掉
+      const broadcastAll = identityChanged || !wasOnline;
+      const sent = this.announceOnline(record, now, identityChanged || !wasOnline || announce, broadcastAll);
       // 地址真的变了才推新候选；被节流掉就等下一次，对端拨号时仍会从匹配里拿到最新的
       if (sent && moved) this.announceCandidates(record, effectiveCandidates);
     }
