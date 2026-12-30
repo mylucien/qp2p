@@ -268,7 +268,13 @@ impl WirePeer {
             waker: Default::default(),
             cloak,
             tunnel_net: Default::default(),
-            rx: Mutex::new(RxBatch { buf: vec![0; 65536], len: 0, off: 0, seg: 1, src: local_addr }),
+            rx: Mutex::new(RxBatch {
+                buf: vec![0; 65536],
+                len: 0,
+                off: 0,
+                seg: 1,
+                src: local_addr,
+            }),
             local_addr,
             local_addr6,
         }))
@@ -738,7 +744,11 @@ impl WirePeer {
     }
 
     /// 一批内层包一次加密、一次 sendmsg。没有可用会话时返回 `false`（什么都没发）。
-    pub async fn send_batch<P: AsRef<[u8]>>(&self, remote: &[u8; 32], payloads: &[P]) -> Result<bool> {
+    pub async fn send_batch<P: AsRef<[u8]>>(
+        &self,
+        remote: &[u8; 32],
+        payloads: &[P],
+    ) -> Result<bool> {
         const OVERHEAD: usize = DATA_HEADER_LEN + super::TAG_LEN;
         let total: usize = payloads.iter().map(|p| p.as_ref().len() + OVERHEAD).sum();
         let mut wire = vec![0u8; total];
@@ -755,12 +765,20 @@ impl WirePeer {
             let (mut at, mut closed) = (0, true);
             for p in payloads {
                 let len = p.as_ref().len() + OVERHEAD;
-                DataHeader { receiver: session.remote_index, counter: session.next_counter() }
-                    .write(&mut wire[at..], self.mask);
+                DataHeader {
+                    receiver: session.remote_index,
+                    counter: session.next_counter(),
+                }
+                .write(&mut wire[at..], self.mask);
                 session.seal(p.as_ref(), &mut wire[at + DATA_HEADER_LEN..at + len])?;
                 self.cloak.apply(&mut wire[at..at + len]);
                 match runs.last_mut() {
-                    Some(r) if !closed && len <= r.2 && r.1 - r.0 + len <= 65_000 && (r.1 - r.0) / r.2 < 64 => {
+                    Some(r)
+                        if !closed
+                            && len <= r.2
+                            && r.1 - r.0 + len <= 65_000
+                            && (r.1 - r.0) / r.2 < 64 =>
+                    {
                         r.1 += len;
                         closed = len < r.2;
                     }
@@ -815,7 +833,8 @@ impl WirePeer {
                 _ => &self.sock,
             };
             if super::udp::send_gso(sock, buf, seg, dst).await.is_ok() {
-                self.sent_packets.fetch_add(buf.len().div_ceil(seg) as u64, Ordering::Relaxed);
+                self.sent_packets
+                    .fetch_add(buf.len().div_ceil(seg) as u64, Ordering::Relaxed);
                 return Ok(());
             }
         }
@@ -865,7 +884,11 @@ impl WirePeer {
         if session.roam_to(src) {
             tracing::info!("[wire] 对端漫游 → {src}");
         }
-        let len = if super::session::is_data(&out[..len]) { len } else { 0 };
+        let len = if super::session::is_data(&out[..len]) {
+            len
+        } else {
+            0
+        };
         table.heard(&remote, index, len > 0);
         Ok(Incoming::Data {
             remote,
@@ -941,10 +964,13 @@ impl WirePeer {
         remac(&mut pkt, &remote);
         self.cloak.apply(&mut pkt);
 
-        self.table
-            .lock()
-            .await
-            .insert_responder(Session::new(local_index, sender, remote, src, transport));
+        self.table.lock().await.insert_responder(Session::new(
+            local_index,
+            sender,
+            remote,
+            src,
+            transport,
+        ));
         self.resps.lock().await.insert(
             remote,
             RecentResp {
@@ -1073,7 +1099,12 @@ impl WirePeer {
             .retain(|_, b| b.at.elapsed() < Duration::from_secs(2));
         let due = self.table.lock().await.due_rekey();
         for (remote, endpoint) in due {
-            let busy = self.pending.lock().await.values().any(|p| p.remote == remote);
+            let busy = self
+                .pending
+                .lock()
+                .await
+                .values()
+                .any(|p| p.remote == remote);
             if !busy {
                 if let Err(e) = self.connect(remote, &[endpoint]).await {
                     tracing::debug!("[wire] 提前重协商失败：{e:#}");
@@ -1142,8 +1173,14 @@ mod bucket_tests {
     use super::*;
     #[tokio::test]
     async fn init_buckets_must_be_reclaimed() {
-        let cfg = WireConfig { keys: StaticKeys::generate(), network_id: "home".into(), psk: None };
-        let p = WirePeer::bind(cfg, "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let cfg = WireConfig {
+            keys: StaticKeys::generate(),
+            network_id: "home".into(),
+            psk: None,
+        };
+        let p = WirePeer::bind(cfg, "127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
         for i in 0..5000u32 {
             let ip = IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + i));
             p.allow_init(ip).await;

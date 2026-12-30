@@ -731,7 +731,11 @@ fn cmd_config(args: &[String]) -> Result<()> {
             set_config(&mut config, key, value)?;
             save_config(&config, &path)?;
             // 口令不回显
-            let shown = if key == "psk" { "（已隐藏）" } else { value };
+            let shown = if key == "psk" {
+                "（已隐藏）"
+            } else {
+                value
+            };
             println!("✓ 已保存 {key} = {shown}");
             println!("  写到 {}", path.display());
             Ok(())
@@ -1146,9 +1150,9 @@ fn configured_psk(config: &Config, network_id: &str) -> Result<Option<[u8; 32]>>
 
 /// 20000..60000 里按身份固定取一个：重启不变（路由器规则可以照配），各节点不同。
 fn stable_port(node_id: &str) -> u16 {
-    let h = node_id
-        .bytes()
-        .fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3));
+    let h = node_id.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+    });
     20000 + (h % 40000) as u16
 }
 
@@ -1429,6 +1433,7 @@ async fn cmd_up_v2(args: &[String]) -> Result<()> {
             routes: shared_routes,
             dir,
             stun,
+            local_addrs: Vec::new(),
         },
         qp2p_core::session::Notify::new(|msg: &str| println!("{msg}")),
     );

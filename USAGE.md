@@ -347,16 +347,9 @@ qp2p up --dataplane v1     # 回到旧的 QUIC 路径（做对比测试用）
 以前的三档轮询（3 / 20 / 60 秒）连 `GET /v1/events` 一起删除了——它会被一台抖动
 设备拖成全网 3 秒一次（线上实测 1184 次/小时）。
 
-```bash
-qp2p up --transport ws          # 强制长连接（默认行为，保留只为兼容旧脚本）
-qp2p config unset transport     # 回默认（auto，等价于 ws）
-```
-
-| 值 | 行为 |
-|---|---|
-| `auto`（默认） | 长连接，断了按 1→60 秒自动重连；断线期间的事件由服务端在重连时补发 |
-| `ws` | 同上（保留旧配置里的写法） |
-| `poll` | **v2 已无轮询**。仍会按长连接运行，启动时打一条提示，把配置改回 `ws` / `auto` 可消掉 |
+没有开关可调，也没有降级路径：`signal_transport` / `--transport` / `qp2p config set transport`
+已在 0.2.0 删除，旧配置里残留的该字段会被忽略，`qp2p config unset transport` 可清掉。
+长连接断了按 1→60 秒自动重连，断线期间的事件由服务端在重连时补发。
 
 - **长连接断了会怎样**：本节点收不到任何撮合请求和上线通知，只能自己往外连——
   也就是「对端唤不醒你」。两端都会各打一条提示，直连不受影响。重连后服务端会按
@@ -439,7 +432,7 @@ qp2p config                        # 「流窗口」一行会显示实际生效�
 则会被夹到范围内。
 
 验收：`qp2p config` 看到「流窗口 : 2097152 字节（auto 按内存，总 16777216 字节）」；
-改完必须重连（Android 断开再连、CLI 重启 `qp2p up`），transport 参数在建连时读取。
+改完必须重连（Android 断开再连、CLI 重启 `qp2p up`）才生效。
 
 ### 其它本机配置
 
@@ -452,7 +445,24 @@ qp2p config set routes 192.168.1.0/24,192.168.2.0/24
 qp2p config unset mtu            # 回到默认
 ```
 
-可用项：`worker` `admin_secret` `node_name` `listen` `mtu` `dev` `stun` `routes` `transport` `busy_poll` `window` `ip`。
+可用项：`worker` `admin_secret` `node_name` `listen` `mtu` `dev` `stun` `routes` `psk` `busy_poll` `window` `ip`。
+
+### 通行口令（可选）
+
+**不设口令也会加密**：数据面固定走 Noise_IK（X25519 + ChaCha20-Poly1305）。口令只是
+额外加一层对称校验——防「已经拿到加入令牌、能注册进网络的人」冒充成员握手，不改变
+窃听/篡改防护水平。设置后同一网络所有节点必须一致，否则握手失败：
+
+```bash
+qp2p config set psk <至少 8 个字符的口令>   # 派生后只存 psk_key（hex），不存口令本身
+qp2p config unset psk                       # 取消口令
+QP2P_PSK=<口令> qp2p up                     # 临时覆盖，不写入配置
+```
+
+- 派生用 Argon2id（盐 = 网络 ID），同口令在不同网络得到不同密钥；启动时算一次。
+- Android 在「高级设置 → 通行口令」里填（存进 Keystore 加密存储）；Windows 图形界面
+  有「口令（可选）」输入框，留空表示保持原口令不变。
+- 改口令后所有节点都要改，并重连生效；一端有一端没有会握手超时。
 取值顺序：命令行 > 配置文件 > 默认值。想让这次的命令行选择长期生效就加 `--save`：
 
 ```bash

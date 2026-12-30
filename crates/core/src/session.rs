@@ -134,7 +134,10 @@ pub(crate) enum WsFeed {
     Online,
     /// 撮合应答（只有 v2 控制面用）
     ConnectOk(serde_json::Value),
-    ConnectError { req: Option<i64>, error: String },
+    ConnectError {
+        req: Option<i64>,
+        error: String,
+    },
     /// 连接坏了或握不上手，附带原因；任务自己会按退避重连。
     Down(String),
     /// 服务端明确说"没有 Durable Object"（HTTP 501）：一次就该降级，

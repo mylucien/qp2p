@@ -1,7 +1,7 @@
 //! 数据面 v2 的会话循环：注册、事件、对端目录、按需 STUN。
 //!
 //! 与 [`crate::session`] 的分工：那个是 QUIC 时代的主循环（拨号、打洞、选边、
-//! 判死重建一大堆），`--dataplane v1` 和安卓还在用；这里是 v2 的——
+//! 判死重建一大堆），`--dataplane v1`（仅桌面端对比测试）还在用；这里是 v2 的——
 //! 数据面换成 [`WirePeer`] 之后**没有主动拨号这回事**：
 //!
 //! - 建连由 TUN 来包触发（`wire::pump` 查目录 → `ensure_connected`），
@@ -65,6 +65,8 @@ pub struct RunnerConfig {
     pub dir: SharedDirectory,
     /// STUN 服务器（在**隧道同一个 socket** 上问）
     pub stun: Vec<String>,
+    /// 额外要报给服务端的内网地址（Android 由 Kotlin 枚举后传进来）
+    pub local_addrs: Vec<std::net::IpAddr>,
 }
 
 /// 数据面 v2 的会话。
@@ -105,6 +107,7 @@ impl Runner {
             routes,
             dir,
             stun: stun_servers,
+            local_addrs,
         } = self.cfg;
         let node_id = identity.node_id();
         let notify = self.notify.clone();
@@ -146,7 +149,7 @@ impl Runner {
         let mut netwatch = crate::netwatch::NetWatch::start();
         let mut net_changed = false;
         let mut announce_addrs = false;
-        let mut seen_addrs = candidates_of(&wire, None);
+        let mut seen_addrs = candidates_of(&wire, None, &local_addrs);
         let mut next_req: i64 = 0;
         // req → 正在等 WS 应答的撮合
         let mut asked: std::collections::HashMap<i64, Asked> = Default::default();
@@ -200,7 +203,7 @@ impl Runner {
                         if std::mem::take(&mut announce_addrs) {
                             let update = serde_json::json!({
                                 "t": "update",
-                                "candidates": candidates_of(&wire, public),
+                                "candidates": candidates_of(&wire, public, &local_addrs),
                             });
                             if let Some(run) = ws_run.as_ref() {
                                 run.request(update);
@@ -279,12 +282,9 @@ impl Runner {
             if std::mem::take(&mut net_changed) {
                 // 一次切网会连着来好几条通知，等它们落定
                 tokio::time::sleep(Duration::from_millis(500)).await;
-                let now = candidates_of(&wire, None);
+                let now = candidates_of(&wire, None, &local_addrs);
                 let obs = wire.stun_probe(&stun_servers, WAKE_STUN_TIMEOUT).await;
-                let mapped = obs
-                    .iter()
-                    .map(|(_, m)| *m)
-                    .find(|a| a.is_ipv4());
+                let mapped = obs.iter().map(|(_, m)| *m).find(|a| a.is_ipv4());
                 if now != seen_addrs || (mapped.is_some() && mapped != public) {
                     seen_addrs = now;
                     public = mapped.or(public);
@@ -341,7 +341,7 @@ impl Runner {
                 register_retry_gap(register_fails)
             };
             if force_register || last_register.elapsed() >= gap {
-                let candidates = candidates_of(&wire, public);
+                let candidates = candidates_of(&wire, public, &local_addrs);
                 let binding = {
                     let msg = binding_message(&node_id.to_string(), &my_key);
                     hex::encode(identity.sign(&msg))
@@ -388,7 +388,7 @@ impl Runner {
                                     "⚠ 网络里有 {old} 个节点还是旧协议（数据面 v1），v2 与它们不能互通",
                                 ));
                                 notify.say(
-                                    "  两端都升到 0.2.x，或都加 --dataplane v1（安卓当前仍是 v1）。",
+                                    "  两端都升到 0.2.x（三端都走 v2）；或只在桌面端用 --dataplane v1 做对比。",
                                 );
                             }
                         }
@@ -454,7 +454,7 @@ impl Runner {
                     "t": "connect",
                     "req": next_req,
                     "target": ask.target.to_string(),
-                    "candidates": candidates_of(&wire, public),
+                    "candidates": candidates_of(&wire, public, &local_addrs),
                 });
                 if ws_up && ws_run.as_ref().is_some_and(|w| w.request(request)) {
                     asked.insert(next_req, ask);
@@ -801,7 +801,11 @@ fn register_retry_gap(fails: u32) -> Duration {
 /// 上报的候选：公网映射 + 本机网卡地址（外加显式绑定时的那个地址）。
 ///
 /// 公网映射必须是「隧道这个 socket」问出来的——另起端口学到的属于那个端口。
-fn candidates_of(wire: &WirePeer, public: Option<SocketAddr>) -> Vec<String> {
+fn candidates_of(
+    wire: &WirePeer,
+    public: Option<SocketAddr>,
+    extra: &[std::net::IpAddr],
+) -> Vec<String> {
     let port = wire.local_addr.port();
     let mut out: Vec<String> = Vec::new();
     if let Some(addr) = public {
@@ -813,6 +817,9 @@ fn candidates_of(wire: &WirePeer, public: Option<SocketAddr>) -> Vec<String> {
     }
     for addr in crate::socket::local_v4_candidates(port) {
         out.push(addr.to_string());
+    }
+    for ip in extra {
+        out.push(SocketAddr::new(*ip, port).to_string());
     }
     // v6 只在本机真有 v6 socket 时报：报了一条自己发不出去的地址，
     // 对端会一直往那儿打，表现为「有候选但永远连不上」

@@ -974,6 +974,7 @@ name = "qp2p-android"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "hex",
  "jni",
  "qp2p-core",
  "serde",

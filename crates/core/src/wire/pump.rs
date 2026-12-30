@@ -265,7 +265,12 @@ async fn send_batched(
         while j < batch.len() && ipv4_dst(&batch[j]) == dst {
             j += 1;
         }
-        let remote = dst.and_then(|d| routes.read().unwrap_or_else(|e| e.into_inner()).remote_for(d));
+        let remote = dst.and_then(|d| {
+            routes
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .remote_for(d)
+        });
         let sent = match remote {
             Some(r) => peer.send_batch(&r, &batch[i..j]).await.unwrap_or_else(|e| {
                 tracing::debug!("[wire] 发送失败：{e:#}");
@@ -283,7 +288,8 @@ async fn send_batched(
                         }
                     }
                     Step::Handshake(remote, endpoints) => {
-                        if let Err(e) = peer.ensure_connected(remote, &endpoints, CONNECT_GAP).await {
+                        if let Err(e) = peer.ensure_connected(remote, &endpoints, CONNECT_GAP).await
+                        {
                             tracing::debug!("[wire] 发起握手失败：{e:#}");
                         }
                     }

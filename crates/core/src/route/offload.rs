@@ -87,7 +87,8 @@ pub fn split(frame: &mut [u8], mut emit: impl FnMut(Vec<u8>)) {
         put16(&mut seg, 2, total as u16);
         put16(&mut seg, 4, id.wrapping_add(i as u16));
         ip_checksum(&mut seg, ihl);
-        seg[ihl + 4..ihl + 8].copy_from_slice(&seq.wrapping_add((i * gso_size) as u32).to_be_bytes());
+        seg[ihl + 4..ihl + 8]
+            .copy_from_slice(&seq.wrapping_add((i * gso_size) as u32).to_be_bytes());
         let mut f = tcp_flags;
         if i + 1 != chunks {
             f &= !(PSH | 0x01);
@@ -115,7 +116,8 @@ fn mergeable(p: &[u8]) -> Option<usize> {
     if hlen < 40 || p.len() <= hlen {
         return None;
     }
-    let ok = fold(sum(0, &p[..20])) == 0xffff && fold(sum(pseudo(p, p.len() - 20), &p[20..])) == 0xffff;
+    let ok =
+        fold(sum(0, &p[..20])) == 0xffff && fold(sum(pseudo(p, p.len() - 20), &p[20..])) == 0xffff;
     ok.then_some(hlen)
 }
 
@@ -145,7 +147,9 @@ pub fn coalesce<P: AsRef<[u8]>>(packets: &[P], out: &mut Vec<u8>) -> usize {
     let (mut used, mut psh) = (1, first[33] & PSH);
     while used < packets.len() && psh == 0 {
         let p = packets[used].as_ref();
-        if p.len() - hlen.min(p.len()) > mss || out.len() - HDR + p.len() - hlen.min(p.len()) > 65535 {
+        if p.len() - hlen.min(p.len()) > mss
+            || out.len() - HDR + p.len() - hlen.min(p.len()) > 65535
+        {
             break;
         }
         if !follows(first, hlen, next, p) {
@@ -200,7 +204,10 @@ mod tests {
         let mut segs = Vec::new();
         split(&mut frame, |s| segs.push(s));
         assert_eq!(segs.len(), 4);
-        assert!(segs.iter().all(|s| mergeable(s).is_some()), "每段校验和都要正确");
+        assert!(
+            segs.iter().all(|s| mergeable(s).is_some()),
+            "每段校验和都要正确"
+        );
         let mut out = Vec::new();
         assert_eq!(coalesce(&segs, &mut out), 4);
         assert_eq!(&out[HDR + 40..], &payload[..]);

@@ -7,17 +7,17 @@
 //! - P1 纯逻辑：候选地址、STUN 编解码、时钟偏移、状态机、身份
 //! - P2 端点与打洞：单 socket + 同 socket STUN + 角色化打洞
 //! - P3 数据面：v2 是 UDP + Noise（`wire`，默认）；v1 是 QUIC 流复用
-//!   （`engine` + `link`，`--dataplane v1` 与安卓还在用）
+//!   （`engine` + `link`，只剩 `--dataplane v1` 对比测试在用）
 
 pub mod candidate;
 pub mod config;
 pub mod engine;
 pub mod identity;
 pub mod link;
+pub mod netwatch;
 pub mod path;
 pub mod peer;
 pub mod route;
-pub mod netwatch;
 pub mod runner;
 pub mod secret_file;
 pub mod session;

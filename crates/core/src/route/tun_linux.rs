@@ -3,10 +3,10 @@
 //! 需要 `CAP_NET_ADMIN`（通常就是 root）。地址、MTU、路由都用 `ip` 命令下发，
 //! 而不是自己算 netlink——这条路径可读、可复现，出错时把命令原文打出来即可定位。
 
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::os::unix::io::AsRawFd;
 use std::process::Command;
-use std::collections::VecDeque;
 use std::sync::Mutex;
 
 use bytes::Bytes;
@@ -74,7 +74,14 @@ impl LinuxTun {
 
         // 失败只是没有卸载，vnet 头照样工作
         // SAFETY: fd 有效，参数按值传
-        if unsafe { libc::ioctl(file.as_raw_fd(), TUNSETOFFLOAD as _, TUN_F_CSUM | TUN_F_TSO4) } < 0 {
+        if unsafe {
+            libc::ioctl(
+                file.as_raw_fd(),
+                TUNSETOFFLOAD as _,
+                TUN_F_CSUM | TUN_F_TSO4,
+            )
+        } < 0
+        {
             tracing::info!("[tun] 内核不支持 TSO 卸载，逐包收发");
         }
 

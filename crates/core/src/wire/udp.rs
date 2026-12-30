@@ -27,10 +27,18 @@ pub fn tune(sock: &UdpSocket) {
 }
 
 /// 一次 sendmsg 发多个 `segment` 字节的数据报（最后一个可以短）。
-pub async fn send_gso(sock: &UdpSocket, buf: &[u8], segment: usize, dst: SocketAddr) -> io::Result<()> {
+pub async fn send_gso(
+    sock: &UdpSocket,
+    buf: &[u8],
+    segment: usize,
+    dst: SocketAddr,
+) -> io::Result<()> {
     let addr = SockAddr::from(dst);
     sock.async_io(Interest::WRITABLE, || {
-        let mut iov = libc::iovec { iov_base: buf.as_ptr() as *mut _, iov_len: buf.len() };
+        let mut iov = libc::iovec {
+            iov_base: buf.as_ptr() as *mut _,
+            iov_len: buf.len(),
+        };
         let mut control = [0u64; 8];
         // SAFETY: msghdr 引用的缓冲区都活到 sendmsg 返回
         unsafe {
@@ -60,7 +68,10 @@ pub async fn send_gso(sock: &UdpSocket, buf: &[u8], segment: usize, dst: SocketA
 /// 非阻塞收一次。返回 `(总长度, 单个数据报长度, 来源)`。
 pub fn try_recv_gro(sock: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, usize, SocketAddr)> {
     sock.try_io(Interest::READABLE, || {
-        let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
+        let mut iov = libc::iovec {
+            iov_base: buf.as_mut_ptr().cast(),
+            iov_len: buf.len(),
+        };
         let mut control = [0u64; 8];
         // SAFETY: storage 由 try_init 提供，recvmsg 只在给定长度内写
         let (n_seg, addr) = unsafe {
@@ -81,14 +92,17 @@ pub fn try_recv_gro(sock: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, usiz
                 let mut c = libc::CMSG_FIRSTHDR(&msg);
                 while !c.is_null() {
                     if (*c).cmsg_level == libc::SOL_UDP && (*c).cmsg_type == libc::UDP_GRO {
-                        seg = std::ptr::read_unaligned(libc::CMSG_DATA(c).cast::<libc::c_int>()) as usize;
+                        seg = std::ptr::read_unaligned(libc::CMSG_DATA(c).cast::<libc::c_int>())
+                            as usize;
                     }
                     c = libc::CMSG_NXTHDR(&msg, c);
                 }
                 Ok((n as usize, seg))
             })?
         };
-        let src = addr.as_socket().ok_or_else(|| io::Error::other("未知地址族"))?;
+        let src = addr
+            .as_socket()
+            .ok_or_else(|| io::Error::other("未知地址族"))?;
         Ok((n_seg.0, n_seg.1.max(1), src))
     })
 }

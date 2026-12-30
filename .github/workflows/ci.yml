@@ -215,6 +215,9 @@ jobs:
               aarch64-unknown-linux-musl)         continue ;;
               # rustc 给 aarch64-linux 加的这个 relax 选项 zig 的驱动不认，去掉
               -Wl,--fix-cortex-a53-843419)        continue ;;
+              # cc-rs 给 aarch64 的 C 编译也塞了这个（ring 0.17 的 asm 走 cc），
+              # zig 的 clang 驱动同样不认，去掉
+              -mfix-cortex-a53-843419)             continue ;;
             esac
             set -- "$@" "$a"
           done

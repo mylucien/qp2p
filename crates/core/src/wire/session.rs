@@ -206,8 +206,7 @@ impl Session {
     /// 阈值必须大于 [`KEEPALIVE_AFTER`]：对端收到数据后会在一秒内回空包，
     /// 正常单向流量因此永远不会触发这里。
     pub fn suspicious(&self, now: Instant) -> bool {
-        self
-            .unanswered_since
+        self.unanswered_since
             .is_some_and(|t| now.saturating_duration_since(t) >= SUSPECT_AFTER)
     }
 
@@ -273,7 +272,11 @@ impl SessionTable {
             None => {
                 self.by_remote.insert(
                     session.remote_public,
-                    Slots { current: index, previous: None, next: None },
+                    Slots {
+                        current: index,
+                        previous: None,
+                        next: None,
+                    },
                 );
             }
         }
@@ -281,10 +284,11 @@ impl SessionTable {
     }
 
     fn promote(&mut self, remote: [u8; 32], index: u32) {
-        let slots = self
-            .by_remote
-            .entry(remote)
-            .or_insert(Slots { current: index, previous: None, next: None });
+        let slots = self.by_remote.entry(remote).or_insert(Slots {
+            current: index,
+            previous: None,
+            next: None,
+        });
         if slots.current == index {
             return;
         }
@@ -320,11 +324,15 @@ impl SessionTable {
     }
 
     pub fn endpoints(&self) -> Vec<([u8; 32], SocketAddr)> {
-        self.current().map(|s| (s.remote_public, s.endpoint)).collect()
+        self.current()
+            .map(|s| (s.remote_public, s.endpoint))
+            .collect()
     }
 
     fn current(&self) -> impl Iterator<Item = &Session> {
-        self.by_remote.values().filter_map(|s| self.by_index.get(&s.current))
+        self.by_remote
+            .values()
+            .filter_map(|s| self.by_index.get(&s.current))
     }
 
     /// 这个对端现在有没有**还能发包**的会话。`None` = 没有会话。
@@ -375,6 +383,10 @@ impl SessionTable {
 
     /// 丢掉空闲太久的会话（不检测、不保活，下次有包再握）。
     pub fn drop_idle(&mut self, idle: Duration) -> usize {
+        // 0 = 保持在线（从不断开）：GUI「空闲断开 0」与 `--idle 0` 都靠这个语义
+        if idle.is_zero() {
+            return 0;
+        }
         let stale: Vec<[u8; 32]> = self
             .current()
             .filter(|s| s.idle_for() >= idle)

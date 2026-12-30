@@ -13,9 +13,9 @@ pub mod keys;
 pub mod peer;
 pub mod pump;
 pub mod replay;
+pub mod session;
 #[cfg(target_os = "linux")]
 mod udp;
-pub mod session;
 
 /// AEAD 认证标签长度（ChaCha20-Poly1305）。
 pub const TAG_LEN: usize = 16;
