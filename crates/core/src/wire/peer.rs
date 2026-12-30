@@ -503,6 +503,16 @@ impl WirePeer {
         Ok(true)
     }
 
+    /// 对这个对端现在有没有还能发包的会话。
+    pub async fn has_usable_session(&self, remote: &[u8; 32]) -> bool {
+        self.table.lock().await.usable(remote) == Some(true)
+    }
+
+    /// 已有可用会话时只发一个保活包开孔，不新开握手（避免并发握手把会话槽挤乱）。
+    pub async fn poke(&self, remote: &[u8; 32]) -> Result<()> {
+        self.send_keepalive(remote).await
+    }
+
     /// 发一个内层包。没有会话就返回 `false`。
     pub async fn send(&self, remote: &[u8; 32], payload: &[u8]) -> Result<bool> {
         let mut pkt = vec![0u8; DATA_HEADER_LEN + payload.len() + super::TAG_LEN];
@@ -934,18 +944,23 @@ impl WirePeer {
             }
         };
         let remote = session.remote_public;
-        let expected = self.ip_resolver.get().and_then(|f| f(remote));
-        // 内层源地址必须是这个对端的虚拟地址：同一个网络里谁都能构造内层包，
-        // 不校验就等于允许成员之间互相冒用 IP
-        if let Some(want) = expected {
-            match crate::route::ip::parse(&out[..len]) {
-                Some(pkt) if pkt.src == want => {}
-                _ => {
-                    tracing::debug!(
-                        "[wire] 内层源地址与 {} 的虚拟地址 {want} 不符，丢弃",
-                        hex::encode(&remote[..8])
-                    );
-                    return Ok(Incoming::Ignored("内层源地址不符"));
+        // 保活包（首字节版本号 0 的随机填充）不是 IP 包：不能拉去解析内层源地址，
+        // 也不能提前 return —— 否则它不会被记成「收到包」，单向流量的会话会被误判黑洞。
+        let data = super::session::is_data(&out[..len]);
+        if data {
+            let expected = self.ip_resolver.get().and_then(|f| f(remote));
+            // 内层源地址必须是这个对端的虚拟地址：同一个网络里谁都能构造内层包，
+            // 不校验就等于允许成员之间互相冒用 IP
+            if let Some(want) = expected {
+                match crate::route::ip::parse(&out[..len]) {
+                    Some(pkt) if pkt.src == want => {}
+                    _ => {
+                        tracing::debug!(
+                            "[wire] 内层源地址与 {} 的虚拟地址 {want} 不符，丢弃",
+                            hex::encode(&remote[..8])
+                        );
+                        return Ok(Incoming::Ignored("内层源地址不符"));
+                    }
                 }
             }
         }
@@ -954,12 +969,8 @@ impl WirePeer {
         if session.roam_to(src) {
             tracing::info!("[wire] 对端漫游 → {src}");
         }
-        let len = if super::session::is_data(&out[..len]) {
-            len
-        } else {
-            0
-        };
-        table.heard(&remote, index, len > 0);
+        table.heard(&remote, index, data);
+        let len = if data { len } else { 0 };
         Ok(Incoming::Data {
             remote,
             endpoint: src,

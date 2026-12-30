@@ -557,8 +557,12 @@ fn apply_reply(
         sync_routes(&guard, routes);
     }
     let (wire, key) = (wire.clone(), ask.key);
-    // 旧会话可能还在（映射过期后的刷新），所以无条件发
+    // 撮合应答常比直连握手慢一步：会话已经建好就不要再开一轮握手，
+    // 并发的多把会话会把三槽表挤乱（双方各发各的、回包解不开）。
     tokio::spawn(async move {
+        if wire.has_usable_session(&key).await {
+            return;
+        }
         if let Err(e) = wire.connect(key, &addrs).await {
             tracing::debug!("[runner] 握手失败：{e:#}");
         }
@@ -638,9 +642,16 @@ fn on_event(
                 return false;
             }
             let wire = wire.clone();
-            // 不用 ensure_connected：对端要求打洞时即使我方还有旧会话也要发包开孔，
-            // 而且这里不能再反过来触发撮合
+            // 对端要求打洞：已经有可用会话就只发一个保活包开孔（不再新开握手，
+            // 否则双向同时发起会把会话槽挤乱）；没有会话才真正握手。
+            // 这里不能再反过来触发撮合。
             tokio::spawn(async move {
+                if wire.has_usable_session(&key).await {
+                    if let Err(e) = wire.poke(&key).await {
+                        tracing::debug!("[runner] 开孔保活失败：{e:#}");
+                    }
+                    return;
+                }
                 if let Err(e) = wire.connect(key, &endpoints).await {
                     tracing::debug!("[runner] 应答撮合失败：{e:#}");
                 }
