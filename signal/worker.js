@@ -15,7 +15,7 @@
  *   只粘代码、不绑 DO 的话，所有业务接口都会返回 503 并提示缺 ROOM。
  */
 
-const VERSION = "2.8.16";
+const VERSION = "2.8.17";
 const TOKEN_PREFIX = "qp2p1_";
 
 const OFFLINE_MS = 150_000; // 超过这个时间没心跳视为离线
@@ -4061,16 +4061,26 @@ export class NetworkRoom {
       // 身份变化与「离线→在线」必须发给所有连接（含 lazy）；只有已经在线、
       // 身份没变时的候选刷新/显式 announce 才允许对 lazy 省掉
       const broadcastAll = identityChanged || !wasOnline;
-      const sent = this.announceOnline(record, now, identityChanged || !wasOnline || announce, broadcastAll);
+      // 广播也要带实时候选（WS 节点的新地址在 attachment 里，record 里是旧行的）
+      const announced = { ...record, candidates: JSON.stringify(effectiveCandidates) };
+      const sent = this.announceOnline(announced, now, identityChanged || !wasOnline || announce, broadcastAll);
       // 地址真的变了才推新候选；被节流掉就等下一次，对端拨号时仍会从匹配里拿到最新的
       if (sent && moved) this.announceCandidates(record, effectiveCandidates);
     }
 
     // 成员快照：这里曾经直接用 publicNode 的 last_seen 判据，强制长连接模式下
     // 注册后 150 秒就把所有对端标成离线，客户端据此停止主动拨号。
+    //
+    // candidates 也必须取实时值：长连接节点的候选只存在 WS attachment 里，
+    // nodes 表那一列还是首次 HTTP register 的旧值。直接 publicNode(n) 会把
+    // 过期端口发给新上线/重连的客户端，对方只会往死地址打洞。
+    const liveView = (n) => ({
+      ...n,
+      candidates: JSON.stringify(this.candidatesOf(n.node_id, n, idx)),
+    });
     const peers = others
       .filter((n) => n.node_id !== nodeId)
-      .map((n) => publicNode(n, now, this.livenessWith(n, now, idx)));
+      .map((n) => publicNode(liveView(n), now, this.livenessWith(n, now, idx)));
 
     return json({
       ok: true,
@@ -4629,8 +4639,9 @@ export class NetworkRoom {
     const rows = this.listNodes()
       .map((n) => {
         const live = this.livenessWith(n, now, idx);
+        const liveCandidates = this.candidatesOf(n.node_id, n, idx);
         return {
-          ...publicNode(n, now, live),
+          ...publicNode({ ...n, candidates: JSON.stringify(liveCandidates) }, now, live),
           node_id: n.node_id,
           advertised: safeParseArray(n.advertise),
           reserved: reservations.some((r) => r.ip === n.virtual_ip && r.node_id === n.node_id),

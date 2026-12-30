@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -217,7 +217,14 @@ struct Pending {
     /// 第一轮不发、等 IPv4 没应答再补发的候选（目前是 IPv6 地址）。
     /// 见 `PumpRoutes::prefer_v4` 的说明。
     deferred: Vec<SocketAddr>,
+    /// IPv6 候选是否已经放行（没 IPv4 时一开始就为 true，否则要等够
+    /// `V6_DEFER` 才放行）。放行后新学到的 IPv6 候选才会立刻发探针。
+    v6_active: bool,
 }
+
+/// IPv6 候选延后多久才补发。给 IPv4 直连和信令撮合（punch_request 引发的
+/// 对端主动握手，实测约 300ms）留够时间；IPv4 真不通时再靠 IPv6 兜底。
+const V6_DEFER: Duration = Duration::from_millis(600);
 
 /// 正在握手时缓存的内层包。
 struct Hold {
@@ -251,6 +258,8 @@ pub struct WirePeer {
     user_psk: Option<[u8; 32]>,
     table: Mutex<SessionTable>,
     pending: Mutex<HashMap<u32, Pending>>,
+    /// `pending` 里还有几条：收包热路径用它做无锁快判，绝大多数包不该因此多锁一次。
+    pending_len: AtomicUsize,
     hold: Mutex<HashMap<[u8; 32], Hold>>,
     /// 最近一次握手回出去的 resp，按对端公钥缓存。
     ///
@@ -307,6 +316,7 @@ impl WirePeer {
             user_psk: cfg.psk,
             table: Mutex::new(SessionTable::default()),
             pending: Mutex::new(HashMap::new()),
+            pending_len: AtomicUsize::new(0),
             hold: Mutex::new(HashMap::new()),
             resps: Mutex::new(HashMap::new()),
             ip_resolver: std::sync::OnceLock::new(),
@@ -371,20 +381,18 @@ impl WirePeer {
     fn spawn_retransmit(&self, index: u32) {
         let me = self.me.clone();
         tokio::spawn(async move {
-            for (step, gap) in [200u64, 200, 250, 250, 300, 300, 500, 500]
-                .into_iter()
-                .enumerate()
-            {
+            for gap in [200u64, 200, 250, 250, 300, 300, 500, 500] {
                 let jitter = rand::Rng::gen_range(&mut rand::thread_rng(), 0..=60);
                 tokio::time::sleep(Duration::from_millis(gap - 30 + jitter)).await;
                 let Some(peer) = me.upgrade() else { return };
-                // 握手完成或超时清掉后表里就没有了
-                // 第二轮（约 400ms）把延后的 IPv6 候选并进本轮目标再发；
-                // 之后就全地址重传
+                // 握手完成或超时清掉后表里就没有了。
+                // 到 V6_DEFER 后把延后的 IPv6 候选并进本轮目标，之后全地址重传。
                 let Some((pkt, endpoints)) = ({
                     let mut pending = peer.pending.lock().await;
                     pending.get_mut(&index).map(|p| {
-                        if step >= 1 && !p.deferred.is_empty() {
+                        if !p.v6_active && !p.deferred.is_empty() && p.started.elapsed() >= V6_DEFER
+                        {
+                            p.v6_active = true;
                             let deferred = std::mem::take(&mut p.deferred);
                             for addr in deferred {
                                 if !p.endpoints.contains(&addr) {
@@ -436,17 +444,27 @@ impl WirePeer {
                 .values_mut()
                 .find(|p| p.remote == remote && p.started.elapsed() < HANDSHAKE_ROUND)
                 .map(|p| {
-                    let new: Vec<SocketAddr> = order
-                        .iter()
-                        .copied()
-                        .filter(|a| !p.endpoints.contains(a))
-                        .collect();
-                    p.endpoints.extend(&new);
-                    (p.pkt.clone(), new)
+                    // 合并新学到的候选时也要守 v4 优先：IPv6 候选在放行前
+                    // 只进 deferred，不能因为紧接着来了一个撮合应答就把它提前发出去
+                    let mut send_now = Vec::new();
+                    for addr in &order {
+                        if p.endpoints.contains(addr) || p.deferred.contains(addr) {
+                            continue;
+                        }
+                        if addr.is_ipv6() && !p.v6_active {
+                            p.deferred.push(*addr);
+                        } else {
+                            p.endpoints.push(*addr);
+                            send_now.push(*addr);
+                        }
+                    }
+                    (p.pkt.clone(), send_now)
                 })
         };
         if let Some((pkt, new)) = joined {
-            self.send_probe(&pkt, &new).await;
+            if !new.is_empty() {
+                self.send_probe(&pkt, &new).await;
+            }
             return Ok(());
         }
         let local_index = self.table.lock().await.fresh_index();
@@ -463,20 +481,21 @@ impl WirePeer {
         remac(&mut pkt, &remote);
         self.cloak.apply(&mut pkt);
 
-        // 先只发 IPv4（有的话），IPv6 候选留到约 400ms 后仍没应答再补发：
+        // 先只发 IPv4（有的话），IPv6 候选留到 V6_DEFER 后仍没应答再补发：
         // 跨运营商 v6 可能是单向黑洞，抢先生效会把 3 秒浪费在坏路径上
-        let (first, deferred): (Vec<SocketAddr>, Vec<SocketAddr>) =
-            if order.iter().any(SocketAddr::is_ipv4) {
-                order.iter().copied().partition(SocketAddr::is_ipv4)
-            } else {
-                (order.clone(), Vec::new())
-            };
+        let has_v4 = order.iter().any(SocketAddr::is_ipv4);
+        let (first, deferred): (Vec<SocketAddr>, Vec<SocketAddr>) = if has_v4 {
+            order.iter().copied().partition(SocketAddr::is_ipv4)
+        } else {
+            (order.clone(), Vec::new())
+        };
+        let v6_active = !has_v4;
 
         tracing::debug!(
             "[wire] 发起握手 remote={} pending={local_index:#x} 立刻={first:?} 延后={deferred:?}",
             hex::encode(&remote[..4]),
         );
-        self.pending.lock().await.insert(
+        let replaced = self.pending.lock().await.insert(
             local_index,
             Pending {
                 remote,
@@ -486,8 +505,12 @@ impl WirePeer {
                 pkt: pkt.clone(),
                 endpoints: first.clone(),
                 deferred: deferred.clone(),
+                v6_active,
             },
         );
+        if replaced.is_none() {
+            self.pending_len.fetch_add(1, Ordering::Relaxed);
+        }
         self.send_junk(&first).await;
         self.send_probe(&pkt, &first).await;
         self.spawn_retransmit(local_index);
@@ -529,6 +552,23 @@ impl WirePeer {
         }
         self.connect(remote, endpoints).await?;
         Ok(true)
+    }
+
+    /// 对端已经主动握手/发来数据：我方这轮尚未完成的主动握手没有意义了，
+    /// 立刻作废（顺带停掉重传与尚未放行的 IPv6 候选）。两端同时发起时，
+    /// 这样只保留一把会话来收敛，不再各建各的再互相挤槽。
+    async fn cancel_pending(&self, remote: &[u8; 32]) {
+        let mut pending = self.pending.lock().await;
+        let before = pending.len();
+        pending.retain(|_, p| &p.remote != remote);
+        let removed = before - pending.len();
+        if removed > 0 {
+            self.pending_len.fetch_sub(removed, Ordering::Relaxed);
+            tracing::debug!(
+                "[wire] 收到对端握手/数据，作废我方未完成的握手 remote={}",
+                hex::encode(&remote[..4])
+            );
+        }
     }
 
     /// 对这个对端现在有没有还能发包的会话。
@@ -1002,6 +1042,9 @@ impl WirePeer {
             hex::encode(&remote[..4]),
             h.counter,
         );
+        if self.pending_len.load(Ordering::Relaxed) > 0 {
+            self.cancel_pending(&remote).await;
+        }
         table.heard(&remote, index, data);
         let len = if data { len } else { 0 };
         Ok(Incoming::Data {
@@ -1044,6 +1087,9 @@ impl WirePeer {
         let Some(remote) = hs.remote_static() else {
             return Ok(Incoming::Ignored("init 没有带静态公钥"));
         };
+
+        // 对端发起了新握手：作废我方并行中的主动握手（重传会走下面的缓存分支）
+        self.cancel_pending(&remote).await;
 
         // 重传的 init：把上次那条 resp 原样重发，而不是「有会话就装死」。
         //
@@ -1144,6 +1190,7 @@ impl WirePeer {
         let Some(entry) = self.pending.lock().await.remove(&receiver) else {
             return Ok(Incoming::Ignored("没有对应的 pending 握手"));
         };
+        self.pending_len.fetch_sub(1, Ordering::Relaxed);
         let mut hs = entry.handshake;
         let mut payload = vec![0u8; buf.len()];
         if let Err(e) = hs.read_message(&buf[RESP_HEADER..RESP_HEADER + RESP_NOISE], &mut payload) {
@@ -1207,13 +1254,21 @@ impl WirePeer {
     /// 清掉超时的握手与空闲会话。调用方按需调用。
     pub async fn tick(&self, idle: Duration) -> Result<()> {
         let has_psk = self.user_psk.is_some();
-        self.pending.lock().await.retain(|_, p| {
-            let live = p.started.elapsed() <= HANDSHAKE_TIMEOUT;
-            if !live && has_psk {
-                tracing::warn!("[wire] 握手超时无应答；对端若在线，请检查两端口令是否一致");
+        {
+            let mut pending = self.pending.lock().await;
+            let before = pending.len();
+            pending.retain(|_, p| {
+                let live = p.started.elapsed() <= HANDSHAKE_TIMEOUT;
+                if !live && has_psk {
+                    tracing::warn!("[wire] 握手超时无应答；对端若在线，请检查两端口令是否一致");
+                }
+                live
+            });
+            let removed = before - pending.len();
+            if removed > 0 {
+                self.pending_len.fetch_sub(removed, Ordering::Relaxed);
             }
-            live
-        });
+        }
         // 2 秒没动静的桶已经回满，删掉等价
         self.init_buckets
             .lock()

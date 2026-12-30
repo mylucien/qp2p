@@ -75,6 +75,12 @@ pub const CHAIN: &[Step] = &[
         tag: "v10",
         new_sqlite_classes: &[],
     },
+    // v11：register 回包 / peer_online / 管理名单里的 candidates 改为取长连接
+    // attachment 的实时值（以前发的是 nodes 表里的旧候选），DO 内逻辑改动。
+    Step {
+        tag: "v11",
+        new_sqlite_classes: &[],
+    },
 ];
 
 /// 链条上最新的标签。
