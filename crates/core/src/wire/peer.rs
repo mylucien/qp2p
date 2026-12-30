@@ -554,9 +554,13 @@ impl WirePeer {
         Ok(true)
     }
 
-    /// 对端已经主动握手/发来数据：我方这轮尚未完成的主动握手没有意义了，
-    /// 立刻作废（顺带停掉重传与尚未放行的 IPv6 候选）。两端同时发起时，
-    /// 这样只保留一把会话来收敛，不再各建各的再互相挤槽。
+    /// 对端已经用建好的会话发来数据：我方这轮尚未完成的主动握手没有意义了，
+    /// 立刻作废（顺带停掉重传与尚未放行的 IPv6 候选）。
+    ///
+    /// 只在「收到数据」时作废、不能在收到 init 时作废：同时握手时双方 init
+    /// 都在路上，若收到对方 init 就把自己的 pending 丢掉，对方回过来的 resp
+    /// 会被丢，两边各只剩一把应答会话、互相发对方没有的接收索引（回归测试
+    /// `simultaneous_handshake_must_converge` 踩过）。
     async fn cancel_pending(&self, remote: &[u8; 32]) {
         let mut pending = self.pending.lock().await;
         let before = pending.len();
@@ -1087,9 +1091,6 @@ impl WirePeer {
         let Some(remote) = hs.remote_static() else {
             return Ok(Incoming::Ignored("init 没有带静态公钥"));
         };
-
-        // 对端发起了新握手：作废我方并行中的主动握手（重传会走下面的缓存分支）
-        self.cancel_pending(&remote).await;
 
         // 重传的 init：把上次那条 resp 原样重发，而不是「有会话就装死」。
         //
