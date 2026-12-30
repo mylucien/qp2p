@@ -33,6 +33,29 @@ const RESP_HEADER: usize = TYPE_LEN + 2 * INDEX_LEN;
 pub const HOLD_PACKETS: usize = 40;
 pub const HOLD_BYTES: usize = 64 * 1024;
 /// init 限速：每个源 IP 每秒补 10 个令牌，最多攒 20 个。
+/// 空载荷时 Noise 消息的固定长度，其后到 mac1 之间是随机填充
+const INIT_NOISE: usize = 96;
+const RESP_NOISE: usize = 48;
+const MAX_PAD: usize = 192;
+
+/// 组一个握手包：头 + Noise 消息 + 随机长度填充 + mac1 占位（由 `remac` 填）。
+/// 头部写完后重算 mac1（它覆盖整个包体）。
+fn remac(pkt: &mut [u8], remote: &[u8; 32]) {
+    let body = pkt.len() - MAC1_LEN;
+    let tag = handshake::mac1_tag(&handshake::mac1_key(remote), &pkt[..body]);
+    pkt[body..].copy_from_slice(&tag);
+}
+
+fn seal_handshake(head: usize, noise: &[u8]) -> Vec<u8> {
+    use rand::{Rng, RngCore};
+    let pad = rand::thread_rng().gen_range(0..=MAX_PAD);
+    let body = head + noise.len() + pad;
+    let mut pkt = vec![0u8; body + MAC1_LEN];
+    pkt[head..head + noise.len()].copy_from_slice(noise);
+    rand::thread_rng().fill_bytes(&mut pkt[head + noise.len()..body]);
+    pkt
+}
+
 const INIT_RATE: f32 = 10.0;
 const INIT_BURST: f32 = 20.0;
 /// 持有队列最长存活：超过就丢。重传交给 TCP，别把过期包灌出去。
@@ -127,11 +150,26 @@ struct RecentResp {
     at: Instant,
 }
 
+/// 一次 GRO 收到的一串数据报，逐个交给上层。
+struct RxBatch {
+    buf: Vec<u8>,
+    len: usize,
+    off: usize,
+    seg: usize,
+    src: SocketAddr,
+}
+
+/// 这么久以内的再次 connect 并进同一轮握手
+const HANDSHAKE_ROUND: Duration = Duration::from_secs(3);
+
 struct Pending {
     remote: [u8; 32],
     handshake: Handshake,
     local_index: u32,
     started: Instant,
+    /// 本轮的 init 原文与目标地址：同一轮里只用这一个握手
+    pkt: Vec<u8>,
+    endpoints: Vec<SocketAddr>,
 }
 
 /// 正在握手时缓存的内层包。
@@ -185,6 +223,13 @@ pub struct WirePeer {
     /// 拿去注册等于报错候选。所以收包循环要认出 STUN 响应并回填到这里。
     stun_waiters: Mutex<HashMap<[u8; 12], tokio::sync::oneshot::Sender<SocketAddr>>>,
     sent_packets: AtomicU64,
+    rx: Mutex<RxBatch>,
+    cloak: header::Cloak,
+    /// 虚拟网段。发往这里的握手会套进隧道自己，一律不用
+    tunnel_net: std::sync::OnceLock<crate::route::Cidr>,
+    me: std::sync::Weak<Self>,
+    /// 要发起新握手时通知控制面走信令撮合（让对端也往回打）
+    waker: std::sync::OnceLock<tokio::sync::mpsc::Sender<[u8; 32]>>,
     pub local_addr: SocketAddr,
     /// v6 socket 的本地地址（有双栈时）。
     pub local_addr6: Option<SocketAddr>,
@@ -198,7 +243,13 @@ impl WirePeer {
             Some(s) => Some(s.local_addr().context("读取本地 IPv6 地址失败")?),
             None => None,
         };
-        Ok(Arc::new(Self {
+        #[cfg(target_os = "linux")]
+        for s in std::iter::once(&sock).chain(sock6.as_ref()) {
+            super::udp::tune(s);
+        }
+        let cloak = header::Cloak::new(&cfg.network_id, cfg.psk.as_ref());
+        Ok(Arc::new_cyclic(|me| Self {
+            me: me.clone(),
             sock: Arc::new(sock),
             sock6: sock6.map(Arc::new),
             mask: header::type_mask(&cfg.network_id),
@@ -214,6 +265,10 @@ impl WirePeer {
             init_buckets: Mutex::new(HashMap::new()),
             stun_waiters: Mutex::new(HashMap::new()),
             sent_packets: AtomicU64::new(0),
+            waker: Default::default(),
+            cloak,
+            tunnel_net: Default::default(),
+            rx: Mutex::new(RxBatch { buf: vec![0; 65536], len: 0, off: 0, seg: 1, src: local_addr }),
             local_addr,
             local_addr6,
         }))
@@ -236,9 +291,98 @@ impl WirePeer {
     }
 
     /// 向所有候选发 init。同一份 init 发给每个候选（候选之间是竞速关系）。
+    async fn send_probe(&self, pkt: &[u8], order: &[SocketAddr]) {
+        for ep in order {
+            // 单个候选发失败不该中止整轮（比如本机没有 v6 时会 ENETUNREACH），
+            // 否则剩下能用的 v4 候选一个都发不出去
+            if let Err(e) = self.send_to(pkt, *ep).await {
+                tracing::debug!("[wire] 探针发不到 {ep}：{e:#}");
+            }
+        }
+    }
+
+    /// 打洞窗口内快速重发同一个 init：丢一个包不该等上层 1 秒后再试。
+    /// 握手完成、超时清掉、或同一对端有了更新的 init 就停。
+    /// 握手前撒几个随机长度的垃圾包：一条流的头几个包不再是固定模样。
+    async fn send_junk(&self, order: &[SocketAddr]) {
+        use rand::{Rng, RngCore};
+        let count = rand::thread_rng().gen_range(1..=3);
+        for _ in 0..count {
+            let mut junk = vec![0u8; rand::thread_rng().gen_range(40..=240)];
+            rand::thread_rng().fill_bytes(&mut junk);
+            self.send_probe(&junk, order).await;
+        }
+    }
+
+    fn spawn_retransmit(&self, index: u32) {
+        let me = self.me.clone();
+        tokio::spawn(async move {
+            for gap in [200u64, 200, 250, 250, 300, 300, 500, 500] {
+                let jitter = rand::Rng::gen_range(&mut rand::thread_rng(), 0..=60);
+                tokio::time::sleep(Duration::from_millis(gap - 30 + jitter)).await;
+                let Some(peer) = me.upgrade() else { return };
+                // 握手完成或超时清掉后表里就没有了
+                let Some((pkt, endpoints)) = peer
+                    .pending
+                    .lock()
+                    .await
+                    .get(&index)
+                    .map(|p| (p.pkt.clone(), p.endpoints.clone()))
+                else {
+                    return;
+                };
+                peer.send_probe(&pkt, &endpoints).await;
+            }
+        });
+    }
+
+    /// 告诉数据面虚拟网段是哪个。
+    pub fn set_tunnel_net(&self, net: crate::route::Cidr) {
+        let _ = self.tunnel_net.set(net);
+    }
+
+    pub(crate) fn in_tunnel(&self, addr: &SocketAddr) -> bool {
+        match (self.tunnel_net.get(), addr.ip()) {
+            (Some(net), IpAddr::V4(ip)) => net.contains(ip),
+            _ => false,
+        }
+    }
+
     pub async fn connect(&self, remote: [u8; 32], endpoints: &[SocketAddr]) -> Result<()> {
         if endpoints.is_empty() {
             anyhow::bail!("没有候选地址");
+        }
+        let mut order: Vec<SocketAddr> = endpoints
+            .iter()
+            .copied()
+            .filter(|a| !self.in_tunnel(a))
+            .collect();
+        if order.is_empty() {
+            anyhow::bail!("候选地址全在虚拟网段里");
+        }
+        // v6 先发：同一运营商 v6 网络里的两个节点能完全绕开 NAT，
+        // 探针先后只差几十毫秒，但先到的那条决定最终建成哪条路径。
+        super::pump::PumpRoutes::prefer_v6(&mut order);
+        // 几个触发源（发包、撮合应答、静默恢复）可能挤在一起：并进同一轮，
+        // 否则握手次数超过会话槽，对端还在用的旧会话会被挤掉
+        let joined = {
+            let mut pending = self.pending.lock().await;
+            pending
+                .values_mut()
+                .find(|p| p.remote == remote && p.started.elapsed() < HANDSHAKE_ROUND)
+                .map(|p| {
+                    let new: Vec<SocketAddr> = order
+                        .iter()
+                        .copied()
+                        .filter(|a| !p.endpoints.contains(a))
+                        .collect();
+                    p.endpoints.extend(&new);
+                    (p.pkt.clone(), new)
+                })
+        };
+        if let Some((pkt, new)) = joined {
+            self.send_probe(&pkt, &new).await;
+            return Ok(());
         }
         let local_index = self.table.lock().await.fresh_index();
         let psk = self.psk_for_remote(&remote);
@@ -247,12 +391,12 @@ impl WirePeer {
         let mut noise = vec![0u8; super::MAX_PACKET];
         let n = hs.write_message(&[], &mut noise)?;
 
-        let mut pkt = vec![0u8; INIT_HEADER + n + MAC1_LEN];
+        debug_assert_eq!(n, INIT_NOISE);
+        let mut pkt = seal_handshake(INIT_HEADER, &noise[..n]);
         header::put_type(&mut pkt, header::TYPE_INIT, self.mask);
         pkt[TYPE_LEN..TYPE_LEN + INDEX_LEN].copy_from_slice(&local_index.to_le_bytes());
-        pkt[INIT_HEADER..INIT_HEADER + n].copy_from_slice(&noise[..n]);
-        let tag = handshake::mac1_tag(&handshake::mac1_key(&remote), &pkt[..INIT_HEADER + n]);
-        pkt[INIT_HEADER + n..].copy_from_slice(&tag);
+        remac(&mut pkt, &remote);
+        self.cloak.apply(&mut pkt);
 
         self.pending.lock().await.insert(
             local_index,
@@ -261,19 +405,13 @@ impl WirePeer {
                 handshake: hs,
                 local_index,
                 started: Instant::now(),
+                pkt: pkt.clone(),
+                endpoints: order.clone(),
             },
         );
-        // v6 先发：同一运营商 v6 网络里的两个节点能完全绕开 NAT，
-        // 探针先后只差几十毫秒，但先到的那条决定最终建成哪条路径。
-        let mut order: Vec<SocketAddr> = endpoints.to_vec();
-        super::pump::PumpRoutes::prefer_v6(&mut order);
-        for ep in order {
-            // 单个候选发失败不该中止整轮（比如本机没有 v6 时会 ENETUNREACH），
-            // 否则剩下能用的 v4 候选一个都发不出去
-            if let Err(e) = self.send_to(&pkt, ep).await {
-                tracing::debug!("[wire] 探针发不到 {ep}：{e:#}");
-            }
-        }
+        self.send_junk(&order).await;
+        self.send_probe(&pkt, &order).await;
+        self.spawn_retransmit(local_index);
         Ok(())
     }
 
@@ -306,6 +444,10 @@ impl WirePeer {
                 return Ok(false);
             }
         }
+        if let Some(waker) = self.waker.get() {
+            // 满了就丢：1 秒后下一个包会再叫一次
+            let _ = waker.try_send(remote);
+        }
         self.connect(remote, endpoints).await?;
         Ok(true)
     }
@@ -329,6 +471,7 @@ impl WirePeer {
             let n = session.seal(payload, &mut pkt[DATA_HEADER_LEN..])?;
             (DATA_HEADER_LEN + n, session.endpoint)
         };
+        self.cloak.apply(&mut pkt[..len]);
         self.send_to(&pkt[..len], endpoint).await?;
         Ok(true)
     }
@@ -338,6 +481,11 @@ impl WirePeer {
         if self.send(remote, payload).await? {
             return Ok(true);
         }
+        self.hold_packet(remote, payload).await;
+        Ok(false)
+    }
+
+    async fn hold_packet(&self, remote: &[u8; 32], payload: &[u8]) {
         let mut hold = self.hold.lock().await;
         let slot = hold.entry(*remote).or_insert_with(|| Hold {
             started: Instant::now(),
@@ -352,14 +500,18 @@ impl WirePeer {
         }
         slot.bytes += payload.len();
         slot.packets.push_back(payload.to_vec());
-        Ok(false)
     }
 
     /// 给某个会话发一个空包（只收到、自己没发时用）。
     ///
     /// 空内层包在收端会被识别成保活（长度 0），不会写进 TUN。
     async fn send_keepalive(&self, remote: &[u8; 32]) -> Result<()> {
-        self.send(remote, &[]).await?;
+        // 不定长的保活：首字节版本号为 0，接收端当空包处理
+        let mut pad = [0u8; 64];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut pad);
+        pad[0] = 0;
+        let len = rand::Rng::gen_range(&mut rand::thread_rng(), 8..=64);
+        self.send(remote, &pad[..len]).await?;
         Ok(())
     }
 
@@ -371,6 +523,9 @@ impl WirePeer {
     /// 这个源 IP 现在允许处理一条 init 吗。
     async fn allow_init(&self, ip: IpAddr) -> bool {
         let mut buckets = self.init_buckets.lock().await;
+        if buckets.len() >= 4096 && !buckets.contains_key(&ip) {
+            return false;
+        }
         let b = buckets.entry(ip).or_insert(Bucket {
             tokens: INIT_BURST,
             at: Instant::now(),
@@ -401,12 +556,20 @@ impl WirePeer {
     /// **调用前必须有别的任务在驱动 [`Self::recv`]**（pump 的收包任务就是）：
     /// 响应由收包循环按 txid 回填，没人收包的话这里只会超时返回空。
     /// 这也是「STUN 和隧道共用一个 socket」的代价——socket 只有一条读路径。
+    /// 只能设一次；没有控制面（静态对端、测试）时不设。
+    pub fn set_waker(&self, waker: tokio::sync::mpsc::Sender<[u8; 32]>) {
+        let _ = self.waker.set(waker);
+    }
+
     pub async fn stun_probe(
         &self,
         servers: &[String],
         timeout: Duration,
     ) -> Vec<(IpAddr, SocketAddr)> {
-        let mut out = Vec::new();
+        use futures_util::stream::{FuturesUnordered, StreamExt};
+        // 同时问所有服务器：一个不通的不该拖慢其它几个
+        let mut waiting = FuturesUnordered::new();
+        let mut sent = Vec::new();
         for raw in servers.iter().take(4) {
             let Ok(server) = raw.parse::<SocketAddr>() else {
                 continue;
@@ -424,12 +587,21 @@ impl WirePeer {
                 self.stun_waiters.lock().await.remove(&txid);
                 continue;
             }
-            match tokio::time::timeout(timeout, rx).await {
-                Ok(Ok(mapped)) => out.push((server.ip(), mapped)),
-                _ => {
-                    self.stun_waiters.lock().await.remove(&txid);
-                }
+            sent.push(txid);
+            waiting.push(async move { rx.await.ok().map(|mapped| (server.ip(), mapped)) });
+        }
+        let mut out = Vec::new();
+        let mut deadline = tokio::time::Instant::now() + timeout;
+        while let Ok(Some(reply)) = tokio::time::timeout_at(deadline, waiting.next()).await {
+            if let Some(reply) = reply {
+                out.push(reply);
+                // 有一个回应就够打洞用了；再多等一小会儿给 NAT 类型判断
+                deadline = deadline.min(tokio::time::Instant::now() + Duration::from_millis(100));
             }
+        }
+        let mut waiters = self.stun_waiters.lock().await;
+        for txid in sent {
+            waiters.remove(&txid);
         }
         out
     }
@@ -486,28 +658,22 @@ impl WirePeer {
     }
 
     pub async fn recv(&self, pkt: &mut [u8], out: &mut [u8]) -> Result<Incoming> {
-        // 两个 socket 共用一条读路径：先用 readable() 判断哪个有包，再去读。
-        // 不能直接 select!(recv_from(pkt), s6.recv_from(pkt))——那是两份 &mut pkt。
-        let from_v6 = match &self.sock6 {
-            Some(s6) => tokio::select! {
-                _ = self.sock.readable() => false,
-                _ = s6.readable() => true,
-            },
-            None => false,
-        };
-        let (n, src) = match (&self.sock6, from_v6) {
-            (Some(s6), true) => s6.recv_from(pkt).await,
-            _ => self.sock.recv_from(pkt).await,
+        let (n, src) = self.next_datagram(pkt).await?;
+        if !crate::stun::is_stun(&pkt[..n]) {
+            self.cloak.apply(&mut pkt[..n]);
         }
-        .context("UDP 收包失败")?;
-        let buf = pkt[..n].to_vec();
+        let buf: &[u8] = &pkt[..n];
+        // 从隧道里绕回来的包：接受它会把会话端点漂到虚拟地址上，形成黑洞
+        if self.in_tunnel(&src) {
+            return Ok(Incoming::Ignored("来源在虚拟网段"));
+        }
 
         // STUN 响应先摘出来：它不在我们自己的帧格式里，掩码校验会直接判成噪声
-        if crate::stun::is_stun(&buf) {
-            if let Some(txid) = crate::stun::txid_of(&buf) {
+        if crate::stun::is_stun(buf) {
+            if let Some(txid) = crate::stun::txid_of(buf) {
                 let waiter = self.stun_waiters.lock().await.remove(&txid);
                 if let Some(tx) = waiter {
-                    if let Ok(mapped) = crate::stun::parse_binding_response(&buf) {
+                    if let Ok(mapped) = crate::stun::parse_binding_response(buf) {
                         let _ = tx.send(mapped);
                     }
                 }
@@ -515,15 +681,149 @@ impl WirePeer {
             return Ok(Incoming::Ignored("STUN 响应"));
         }
 
-        let Some(kind) = header::get_type(&buf, self.mask) else {
+        let Some(kind) = header::get_type(buf, self.mask) else {
             return Ok(Incoming::Ignored("类型不对（不是本网络，或只是噪声）"));
         };
         match kind {
-            header::TYPE_DATA => self.on_data(&buf, src, out).await,
-            header::TYPE_INIT => self.on_init(&buf, src).await,
-            header::TYPE_RESP => self.on_resp(&buf, src).await,
+            header::TYPE_DATA => self.on_data(buf, src, out).await,
+            header::TYPE_INIT => self.on_init(buf, src).await,
+            header::TYPE_RESP => self.on_resp(buf, src).await,
             _ => Ok(Incoming::Ignored("未知类型")),
         }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    async fn next_datagram(&self, pkt: &mut [u8]) -> Result<(usize, SocketAddr)> {
+        let from_v6 = match &self.sock6 {
+            Some(s6) => tokio::select! {
+                _ = self.sock.readable() => false,
+                _ = s6.readable() => true,
+            },
+            None => false,
+        };
+        match (&self.sock6, from_v6) {
+            (Some(s6), true) => s6.recv_from(pkt).await,
+            _ => self.sock.recv_from(pkt).await,
+        }
+        .context("UDP 收包失败")
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn next_datagram(&self, pkt: &mut [u8]) -> Result<(usize, SocketAddr)> {
+        let mut rx = self.rx.lock().await;
+        while rx.off >= rx.len {
+            let sock: &UdpSocket = match &self.sock6 {
+                Some(s6) => tokio::select! {
+                    r = self.sock.readable() => { r?; &self.sock }
+                    r = s6.readable() => { r?; s6 }
+                },
+                None => {
+                    self.sock.readable().await?;
+                    &self.sock
+                }
+            };
+            match super::udp::try_recv_gro(sock, &mut rx.buf) {
+                Ok((len, seg, src)) => {
+                    (rx.len, rx.off, rx.seg, rx.src) = (len, 0, seg, src);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e).context("UDP 收包失败"),
+            }
+        }
+        let end = (rx.off + rx.seg).min(rx.len);
+        let n = (end - rx.off).min(pkt.len());
+        pkt[..n].copy_from_slice(&rx.buf[rx.off..rx.off + n]);
+        rx.off = end;
+        Ok((n, rx.src))
+    }
+
+    /// 一批内层包一次加密、一次 sendmsg。没有可用会话时返回 `false`（什么都没发）。
+    pub async fn send_batch<P: AsRef<[u8]>>(&self, remote: &[u8; 32], payloads: &[P]) -> Result<bool> {
+        const OVERHEAD: usize = DATA_HEADER_LEN + super::TAG_LEN;
+        let total: usize = payloads.iter().map(|p| p.as_ref().len() + OVERHEAD).sum();
+        let mut wire = vec![0u8; total];
+        // (起点, 终点, 段长)：GSO 要求同一批里等长，只有最后一个可以短
+        let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+        let (endpoint, stale, keep) = {
+            let mut table = self.table.lock().await;
+            let Some(session) = table.by_remote(remote) else {
+                return Ok(false);
+            };
+            if session.expired_for_send() {
+                return Ok(false);
+            }
+            let (mut at, mut closed) = (0, true);
+            for p in payloads {
+                let len = p.as_ref().len() + OVERHEAD;
+                DataHeader { receiver: session.remote_index, counter: session.next_counter() }
+                    .write(&mut wire[at..], self.mask);
+                session.seal(p.as_ref(), &mut wire[at + DATA_HEADER_LEN..at + len])?;
+                self.cloak.apply(&mut wire[at..at + len]);
+                match runs.last_mut() {
+                    Some(r) if !closed && len <= r.2 && r.1 - r.0 + len <= 65_000 && (r.1 - r.0) / r.2 < 64 => {
+                        r.1 += len;
+                        closed = len < r.2;
+                    }
+                    _ => {
+                        runs.push((at, at + len, len));
+                        closed = false;
+                    }
+                }
+                at += len;
+            }
+            let stale = session.take_stale();
+            (session.endpoint, stale, stale || session.repunching())
+        };
+        if keep {
+            // 旧映射可能已经死了：留一份，新会话建好后补发（重复包内层协议能容忍）
+            for p in payloads {
+                self.hold_packet(remote, p.as_ref()).await;
+            }
+        }
+        if stale {
+            self.repunch(*remote, endpoint).await;
+        }
+        for (start, end, seg) in runs {
+            self.send_run(&wire[start..end], seg, endpoint).await?;
+        }
+        Ok(true)
+    }
+
+    /// 旧会话照常用，同时让控制面撮合、自己也发一个新 init。
+    async fn repunch(&self, remote: [u8; 32], endpoint: SocketAddr) {
+        if let Some(waker) = self.waker.get() {
+            let _ = waker.try_send(remote);
+        }
+        if let Err(e) = self.connect(remote, &[endpoint]).await {
+            tracing::debug!("[wire] 重新打洞失败：{e:#}");
+        }
+    }
+
+    /// 本机换了网络：让每个在用的对端从新地址重新打洞。
+    pub async fn repunch_all(&self) {
+        let live = self.table.lock().await.endpoints();
+        for (remote, endpoint) in live {
+            self.repunch(remote, endpoint).await;
+        }
+    }
+
+    async fn send_run(&self, buf: &[u8], seg: usize, dst: SocketAddr) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let sock = match (&self.sock6, dst.is_ipv6()) {
+                (Some(s6), true) => s6,
+                _ => &self.sock,
+            };
+            if super::udp::send_gso(sock, buf, seg, dst).await.is_ok() {
+                self.sent_packets.fetch_add(buf.len().div_ceil(seg) as u64, Ordering::Relaxed);
+                return Ok(());
+            }
+        }
+        // 网卡或内核不支持 GSO：逐个发
+        for chunk in buf.chunks(seg) {
+            self.send_to(chunk, dst).await?;
+        }
+        Ok(())
     }
 
     async fn on_data(&self, buf: &[u8], src: SocketAddr, out: &mut [u8]) -> Result<Incoming> {
@@ -560,10 +860,13 @@ impl WirePeer {
                 }
             }
         }
+        let index = h.receiver;
         // 成功解密 = 身份已被 AEAD 确认，源地址变了就是漫游
         if session.roam_to(src) {
             tracing::info!("[wire] 对端漫游 → {src}");
         }
+        let len = if super::session::is_data(&out[..len]) { len } else { 0 };
+        table.heard(&remote, index, len > 0);
         Ok(Incoming::Data {
             remote,
             endpoint: src,
@@ -572,11 +875,7 @@ impl WirePeer {
     }
 
     async fn on_init(&self, buf: &[u8], src: SocketAddr) -> Result<Incoming> {
-        // 最便宜的检查放最前面：限速不通过连 mac1 都不算
-        if !self.allow_init(src.ip()).await {
-            return Ok(Incoming::Ignored("init 限速"));
-        }
-        let min = INIT_HEADER + MAC1_LEN + 32;
+        let min = INIT_HEADER + INIT_NOISE + MAC1_LEN;
         if buf.len() < min {
             return Ok(Incoming::Ignored("init 太短"));
         }
@@ -588,6 +887,10 @@ impl WirePeer {
             // 零回应：不回包，不给反射放大器任何机会
             return Ok(Incoming::Ignored("mac1 不合法"));
         }
+        // mac1 通过才建限速桶：陌生人不能靠伪造源地址撑大这张表
+        if !self.allow_init(src.ip()).await {
+            return Ok(Incoming::Ignored("init 限速"));
+        }
 
         let sender = u32::from_le_bytes(
             buf[TYPE_LEN..TYPE_LEN + INDEX_LEN]
@@ -597,7 +900,7 @@ impl WirePeer {
         let psk = self.psk_for_responder();
         let mut hs = Handshake::responder(&self.keys, &psk, &self.prologue)?;
         let mut payload = vec![0u8; buf.len()];
-        if let Err(e) = hs.read_message(&buf[INIT_HEADER..mac1_at], &mut payload) {
+        if let Err(e) = hs.read_message(&buf[INIT_HEADER..INIT_HEADER + INIT_NOISE], &mut payload) {
             tracing::debug!("[wire] init 解密失败：{e:#}");
             return Ok(Incoming::Ignored("init 解密失败（口令不符？）"));
         }
@@ -616,7 +919,9 @@ impl WirePeer {
                 if entry.sender == sender && entry.at.elapsed() < DUPLICATE_INIT_WINDOW {
                     let pkt = entry.pkt.clone();
                     drop(cached);
-                    self.send_to(&pkt, src).await?;
+                    if let Err(e) = self.send_to(&pkt, src).await {
+                        tracing::debug!("[wire] 重发 resp 失败：{e:#}");
+                    }
                     return Ok(Incoming::Ignored("重复 init（重发缓存的 resp）"));
                 }
             }
@@ -628,18 +933,18 @@ impl WirePeer {
         let transport = hs.into_transport()?;
 
         let local_index = self.table.lock().await.fresh_index();
-        let mut pkt = vec![0u8; RESP_HEADER + n + MAC1_LEN];
+        debug_assert_eq!(n, RESP_NOISE);
+        let mut pkt = seal_handshake(RESP_HEADER, &noise[..n]);
         header::put_type(&mut pkt, header::TYPE_RESP, self.mask);
         pkt[TYPE_LEN..TYPE_LEN + INDEX_LEN].copy_from_slice(&local_index.to_le_bytes());
         pkt[TYPE_LEN + INDEX_LEN..RESP_HEADER].copy_from_slice(&sender.to_le_bytes());
-        pkt[RESP_HEADER..RESP_HEADER + n].copy_from_slice(&noise[..n]);
-        let tag = handshake::mac1_tag(&handshake::mac1_key(&remote), &pkt[..RESP_HEADER + n]);
-        pkt[RESP_HEADER + n..].copy_from_slice(&tag);
+        remac(&mut pkt, &remote);
+        self.cloak.apply(&mut pkt);
 
         self.table
             .lock()
             .await
-            .insert(Session::new(local_index, sender, remote, src, transport));
+            .insert_responder(Session::new(local_index, sender, remote, src, transport));
         self.resps.lock().await.insert(
             remote,
             RecentResp {
@@ -648,8 +953,7 @@ impl WirePeer {
                 at: Instant::now(),
             },
         );
-        self.send_to(&pkt, src).await?;
-        self.flush_hold(&remote).await?;
+        self.reply_and_flush(Some((&pkt, src)), &remote).await;
 
         Ok(Incoming::Handshake {
             remote,
@@ -658,7 +962,7 @@ impl WirePeer {
     }
 
     async fn on_resp(&self, buf: &[u8], src: SocketAddr) -> Result<Incoming> {
-        let min = RESP_HEADER + MAC1_LEN + 16;
+        let min = RESP_HEADER + RESP_NOISE + MAC1_LEN;
         if buf.len() < min {
             return Ok(Incoming::Ignored("resp 太短"));
         }
@@ -698,7 +1002,7 @@ impl WirePeer {
         };
         let mut hs = entry.handshake;
         let mut payload = vec![0u8; buf.len()];
-        if let Err(e) = hs.read_message(&buf[RESP_HEADER..mac1_at], &mut payload) {
+        if let Err(e) = hs.read_message(&buf[RESP_HEADER..RESP_HEADER + RESP_NOISE], &mut payload) {
             tracing::debug!("[wire] resp 解密失败：{e:#}");
             return Ok(Incoming::Ignored("resp 解密失败"));
         }
@@ -710,7 +1014,13 @@ impl WirePeer {
             .lock()
             .await
             .insert(Session::new(local_index, sender, remote, src, transport));
-        self.flush_hold(&remote).await?;
+        // 手上没有待发数据也要发一个空包：responder 靠它确认这把新会话
+        if !self.hold.lock().await.contains_key(&remote) {
+            if let Err(e) = self.send_keepalive(&remote).await {
+                tracing::debug!("[wire] 确认包发送失败：{e:#}");
+            }
+        }
+        self.reply_and_flush(None, &remote).await;
 
         Ok(Incoming::Handshake {
             remote,
@@ -719,6 +1029,18 @@ impl WirePeer {
     }
 
     /// 把某个对端缓存的内层包按序发出去。
+    /// 发送失败只记日志：从 recv() 抛出去会让收包任务退出。
+    async fn reply_and_flush(&self, resp: Option<(&[u8], SocketAddr)>, remote: &[u8; 32]) {
+        if let Some((pkt, dst)) = resp {
+            if let Err(e) = self.send_to(pkt, dst).await {
+                tracing::debug!("[wire] 回 resp 失败：{e:#}");
+            }
+        }
+        if let Err(e) = self.flush_hold(remote).await {
+            tracing::debug!("[wire] 冲刷持有队列失败：{e:#}");
+        }
+    }
+
     async fn flush_hold(&self, remote: &[u8; 32]) -> Result<()> {
         let packets = {
             let mut hold = self.hold.lock().await;
@@ -736,10 +1058,28 @@ impl WirePeer {
 
     /// 清掉超时的握手与空闲会话。调用方按需调用。
     pub async fn tick(&self, idle: Duration) -> Result<()> {
-        self.pending
+        let has_psk = self.user_psk.is_some();
+        self.pending.lock().await.retain(|_, p| {
+            let live = p.started.elapsed() <= HANDSHAKE_TIMEOUT;
+            if !live && has_psk {
+                tracing::warn!("[wire] 握手超时无应答；对端若在线，请检查两端口令是否一致");
+            }
+            live
+        });
+        // 2 秒没动静的桶已经回满，删掉等价
+        self.init_buckets
             .lock()
             .await
-            .retain(|_, p| p.started.elapsed() <= HANDSHAKE_TIMEOUT);
+            .retain(|_, b| b.at.elapsed() < Duration::from_secs(2));
+        let due = self.table.lock().await.due_rekey();
+        for (remote, endpoint) in due {
+            let busy = self.pending.lock().await.values().any(|p| p.remote == remote);
+            if !busy {
+                if let Err(e) = self.connect(remote, &[endpoint]).await {
+                    tracing::debug!("[wire] 提前重协商失败：{e:#}");
+                }
+            }
+        }
 
         // 单向流量补空包 / 黑洞会话摘除。两条都靠「会话自己的收发时间」判断，
         // 不需要 QUIC 那种连接级 ack。
@@ -795,5 +1135,21 @@ impl WirePeer {
             .with_context(|| format!("UDP 发送到 {dst} 失败"))?;
         self.sent_packets.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+}
+#[cfg(test)]
+mod bucket_tests {
+    use super::*;
+    #[tokio::test]
+    async fn init_buckets_must_be_reclaimed() {
+        let cfg = WireConfig { keys: StaticKeys::generate(), network_id: "home".into(), psk: None };
+        let p = WirePeer::bind(cfg, "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        for i in 0..5000u32 {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + i));
+            p.allow_init(ip).await;
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        p.tick(Duration::from_secs(1)).await.unwrap();
+        assert_eq!(p.init_buckets.lock().await.len(), 0, "桶从不回收");
     }
 }

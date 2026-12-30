@@ -113,6 +113,26 @@ fn write_secret(path: &std::path::Path, hex: &str) -> Result<()> {
     Ok(())
 }
 
+/// 用户口令 → 32 字节预共享密钥（Argon2id，19 MiB / 2 轮）。
+/// 盐来自网络 ID：同一口令在不同网络得到不同密钥。只在启动或改配置时算一次。
+pub fn psk_from_passphrase(passphrase: &str, network_id: &str) -> anyhow::Result<[u8; 32]> {
+    if passphrase.chars().count() < 8 {
+        anyhow::bail!("口令至少 8 个字符");
+    }
+    let params = argon2::Params::new(19 * 1024, 2, 1, Some(32))
+        .map_err(|e| anyhow::anyhow!("Argon2 参数: {e}"))?;
+    let argon = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+    let mut out = [0u8; 32];
+    argon
+        .hash_password_into(
+            passphrase.as_bytes(),
+            format!("qp2p-psk|{network_id}").as_bytes(),
+            &mut out,
+        )
+        .map_err(|e| anyhow::anyhow!("口令派生失败: {e}"))?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

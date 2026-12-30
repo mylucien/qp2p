@@ -15,7 +15,7 @@
  *   只粘代码、不绑 DO 的话，所有业务接口都会返回 503 并提示缺 ROOM。
  */
 
-const VERSION = "2.8.14";
+const VERSION = "2.8.15";
 const TOKEN_PREFIX = "qp2p1_";
 
 const OFFLINE_MS = 150_000; // 超过这个时间没心跳视为离线
@@ -244,7 +244,6 @@ async function route(request, url, env, ctx) {
   if (path === "/v1/register" && method === "POST") return joinOrRegister(request, env, url, true);
   if (path === "/v1/connect" && method === "POST") return connect(request, env, url);
   if (path === "/v1/leave" && method === "POST") return leave(request, env, url);
-  if (path === "/v1/events" && isRead) return events(request, env, url);
 
   return err(404, "not_found", `${method} ${path}`);
 }
@@ -1579,10 +1578,6 @@ async function joinOrRegister(request, env, url, needCandidates) {
 
 async function connect(request, env, url) {
   return forwardToRoom(request, env, url, "/i/connect");
-}
-
-async function events(request, env, url) {
-  return forwardToRoom(request, env, url, "/i/events");
 }
 
 async function leave(request, env, url) {
@@ -3126,7 +3121,6 @@ export class NetworkRoom {
       if (path === "/i/join" && method === "POST") return await this.handleJoinRegister(request, false);
       if (path === "/i/register" && method === "POST") return await this.handleJoinRegister(request, true);
       if (path === "/i/connect" && method === "POST") return await this.handleConnect(request);
-      if (path === "/i/events" && method === "GET") return await this.handleEvents(request);
       if (path === "/i/leave" && method === "POST") return await this.handleLeave(request);
 
       // 管理面：鉴权与审计留在 Worker（控制面），这里只做数据面
@@ -3617,8 +3611,23 @@ export class NetworkRoom {
    * v3.0 一律落库（B1「有 socket 就不落库」留作后续优化）：落库才能让断线重连
    * 用 since 补齐。直投只是省掉一轮 wakeup 延迟，不是替代。
    */
-  emit(to, type, payload) {
+  /** 客户端声明了 `lazy`：不需要在线状态广播，撮合事件不需要补发。 */
+  isLazy(ws) {
+    return String(this.attachment(ws).caps ?? "").split(",").includes("lazy");
+  }
+
+  emit(to, type, payload, { presence = false } = {}) {
     const data = payload ?? {};
+    if (to !== BROADCAST && type === "punch_request") {
+      // 打洞请求几秒后就没用了。对端在线就直接推，不写库（seq 0 不推进游标）
+      const ws = this.socketIndex().get(to);
+      if (ws && this.isLazy(ws) && this.deliver(ws, wsEvent(0, type, data)) !== false) return 0;
+    }
+    if (to === BROADCAST && presence) {
+      const all = this.state.getWebSockets?.() ?? [];
+      // 全是 lazy 连接时没有人要这条事件，连行都不写
+      if (all.length > 0 && all.every((ws) => this.isLazy(ws))) return 0;
+    }
     this.sql.exec(
       "INSERT INTO events (to_node, type, payload, created_at) VALUES (?, ?, ?, ?)",
       to, type, JSON.stringify(data), Date.now(),
@@ -3627,7 +3636,9 @@ export class NetworkRoom {
 
     const msg = wsEvent(seq, type, data);
     if (to === BROADCAST) {
-      for (const ws of this.state.getWebSockets?.() ?? []) this.deliver(ws, msg);
+      for (const ws of this.state.getWebSockets?.() ?? []) {
+        if (!(presence && this.isLazy(ws))) this.deliver(ws, msg);
+      }
     } else {
       const ws = this.socketIndex().get(to);
       if (ws) this.deliver(ws, msg);
@@ -3653,7 +3664,7 @@ export class NetworkRoom {
    * 被节流也不会漏掉新地址：对端要拨号时会走 `/i/connect` 撮合，服务端每次都从
    * nodes 表读**最新** candidates 投给 `punch_request`，不依赖这条广播。
    */
-  announceOnline(node, now, force) {
+  announceOnline(node, now, force, identityChanged = false) {
     const key = node.node_id;
     const gap = Number(this.env.ONLINE_ANNOUNCE_MS ?? ONLINE_ANNOUNCE_MS);
     const last = this.onlineAnnounced.get(key) ?? 0;
@@ -3661,7 +3672,9 @@ export class NetworkRoom {
     // 这张表只增不减会随节点数涨到上限（256），这里顺手做个简单的容量保护
     if (this.onlineAnnounced.size > 1024) this.onlineAnnounced.clear();
     this.onlineAnnounced.set(key, now);
-    this.emit(BROADCAST, "peer_online", publicNode(node, now));
+    // 身份变化（新成员、换公钥/地址/名字）所有人都要知道；单纯上下线或换候选，
+    // lazy 客户端撮合时当场就能拿到
+    this.emit(BROADCAST, "peer_online", publicNode(node, now), { presence: !identityChanged });
     return true;
   }
 
@@ -4036,8 +4049,14 @@ export class NetworkRoom {
     // announce：客户端主动要求"这次也算上线一次"，覆盖「在线 + 候选没变」
     // 这种服务端看不出来、但对端确实需要知道的情况（见上面 announce 的说明）。
     // 走 announceOnline：真上线 / 显式 announce 不节流，单纯「候选变了」按间隔节流。
-    if ((!wasOnline || moved || announce) && effectiveCandidates.length > 0) {
-      const sent = this.announceOnline(record, now, !wasOnline || announce);
+    const identityChanged =
+      !existing ||
+      existing.name !== record.name ||
+      existing.virtual_ip !== record.virtual_ip ||
+      (existing.x25519 ?? "") !== record.x25519 ||
+      (existing.xsig ?? "") !== record.xsig;
+    if ((identityChanged || !wasOnline || moved || announce) && effectiveCandidates.length > 0) {
+      const sent = this.announceOnline(record, now, identityChanged || !wasOnline || announce, identityChanged);
       // 地址真的变了才推新候选；被节流掉就等下一次，对端拨号时仍会从匹配里拿到最新的
       if (sent && moved) this.announceCandidates(record, effectiveCandidates);
     }
@@ -4101,63 +4120,6 @@ export class NetworkRoom {
     return json({ ok: true, ...done.reply });
   }
 
-  async handleEvents(request) {
-    this.sweep();
-    const network = this.net();
-    if (!network) return err(503, "room_unavailable", "这个 DO 还没有网络上下文");
-
-    const url = new URL(request.url);
-    const nodeId = (url.searchParams.get("node_id") ?? "").toLowerCase();
-    if (!/^[0-9a-f]{32}$/.test(nodeId)) {
-      return err(400, "invalid_node_id", "node_id 必须是 32 位十六进制");
-    }
-    const since = Math.max(0, Number(url.searchParams.get("since") ?? 0) || 0);
-
-    const now = Date.now();
-    const node = this.getNode(nodeId);
-    if (!node) return err(404, "unknown_node", "先 register 再拉事件");
-
-    // GET 没有请求体：把参与签名的查询参数拼成同样结构再算摘要
-    const signedBody = {
-      node_id: nodeId,
-      since,
-      ts: Number(url.searchParams.get("ts")),
-      nonce: url.searchParams.get("nonce"),
-    };
-    const bad = await this.verifyReq({
-      op: "events",
-      body: { ...signedBody, sig: url.searchParams.get("sig") },
-      pubkey: node.pubkey,
-      now,
-      trackReplay: false,
-    });
-    if (bad) return err(403, "bad_signature", bad);
-
-    // 签名用的是客户端发来的 since，校验通过后再钳制：换引擎后旧游标会大于
-    // 当前最大 seq，不钳制的话客户端会一直拿到空列表（只能靠重启自愈）。
-    const from = this.clampSince(since);
-
-    const wasOffline = now - node.last_seen > OFFLINE_MS;
-    if (now - node.last_seen >= HEARTBEAT_MS) this.touchNode(nodeId, now);
-
-    const minCreatedAt = from === 0 ? now - 30_000 : 0;
-    const rows = this.pullEvents(nodeId, from, MAX_EVENTS, minCreatedAt);
-    const cursor = rows.length > 0 ? rows[rows.length - 1].id : from;
-
-    if (wasOffline && safeParseArray(node.candidates).length > 0) {
-      // 这里也走节流：轮询节点每次唤醒都写一次 last_seen，写库一旦异常，
-      // `wasOffline` 会一直为真，于是每次拉事件都广播 + 写一行 events。
-      // 真上线在 150 秒阈值上本来就超过节流间隔，节流对正常路径没有影响。
-      this.announceOnline({ ...node, last_seen: now }, now, false);
-    }
-
-    return json({
-      ok: true,
-      cursor,
-      events: rows.map((r) => ({ seq: r.id, type: r.type, ...safeParse(r.payload) })),
-      server_ms: now,
-    });
-  }
 
   async handleLeave(request) {
     this.sweep();
@@ -4268,10 +4230,13 @@ export class NetworkRoom {
 
     // 同一 node 只留一条 socket：旧连接以 4000 关掉。
     // 客户端必须按「连接代次」处理这条码，否则自己的重连会被这条 4000 误停（§5.2）。
-    const existing = this.socketIndex().get(nodeId);
-    if (existing) {
+    for (const old of this.state.getWebSockets?.() ?? []) {
+      if (this.attachment(old).node !== nodeId) continue;
+      // 半开的旧连接（客户端换了网络）关闭握手完不成，会一直留在列表里：
+      // 先打标记，免得之后按旧候选撮合、或把事件推进黑洞
+      this.updateAttachment(old, { superseded: true });
       try {
-        existing.close(WS_CLOSE_SUPERSEDED, "superseded");
+        old.close(WS_CLOSE_SUPERSEDED, "superseded");
       } catch {
         // 半开的 socket 关不掉是常态，不影响新连接
       }
@@ -4386,6 +4351,11 @@ export class NetworkRoom {
   onConnectMsg(ws, nodeId, m) {
     const req = m.req ?? null;
     const target = String(m.target ?? "").toLowerCase();
+    // 按需 STUN 后的新地址随撮合一起带上，省掉一次 HTTP register
+    const parsed = Array.isArray(m.candidates) ? parseCandidates(m.candidates, null) : null;
+    if (parsed && parsed.candidates.length > 0) {
+      this.updateAttachment(ws, { candidates: parsed.candidates });
+    }
     const r = this.matchmake(nodeId, target);
     if (!r.ok) return this.send(ws, { t: "error", req, error: r.error, detail: r.detail });
     // 与 throw 一致：载荷里的 t（打洞时间）在 WS 侧叫 punch_at，不覆盖消息类型
@@ -4566,7 +4536,7 @@ export class NetworkRoom {
     };
     for (const ws of this.state.getWebSockets?.() ?? []) {
       const a = this.attachment(ws);
-      if (!a.node || a.node === nodeId) continue;
+      if (!a.node || a.node === nodeId || this.isLazy(ws)) continue;
       this.deliver(ws, msg);
     }
   }
@@ -4576,7 +4546,7 @@ export class NetworkRoom {
     const idx = new Map();
     for (const ws of this.state.getWebSockets?.() ?? []) {
       const a = this.attachment(ws);
-      if (a?.node) idx.set(a.node, ws);
+      if (a?.node && !a.superseded) idx.set(a.node, ws);
     }
     return idx;
   }

@@ -61,6 +61,14 @@ pub struct Session {
     keepalive_due: Instant,
     /// 上次收到包之后又发出去了几个包（不包含空保活）
     sent_since_recv: u64,
+    /// 第一个还没得到任何回应的数据包是什么时候发的
+    unanswered_since: Option<Instant>,
+    /// 最近一次收到**非空**数据（空保活不算，否则两端会无限互 ping）
+    last_data_recv: Option<Instant>,
+    /// 本机是不是这条会话的握手发起方（只有发起方提前重协商）
+    pub initiator: bool,
+    /// 上次因为静默太久而刷新打洞是什么时候
+    refreshed: Option<Instant>,
     transport: snow::StatelessTransportState,
     send_counter: u64,
     replay: ReplayWindow,
@@ -88,6 +96,10 @@ impl Session {
             last_send: now,
             keepalive_due: now + keepalive_gap(),
             sent_since_recv: 0,
+            unanswered_since: None,
+            last_data_recv: None,
+            initiator: false,
+            refreshed: None,
             transport,
             send_counter: 0,
             replay: ReplayWindow::new(),
@@ -111,8 +123,12 @@ impl Session {
             .checked_add(1)
             .context("会话计数器溢出，必须重协商")?;
         self.sent = self.sent.saturating_add(1);
-        self.last_active = Instant::now();
-        self.last_send = Instant::now();
+        let now = Instant::now();
+        self.last_send = now;
+        if is_data(plain) {
+            self.last_active = now;
+            self.unanswered_since.get_or_insert(now);
+        }
         // 空包是保活，不算「发了数据等回应」
         if !plain.is_empty() {
             self.sent_since_recv = self.sent_since_recv.saturating_add(1);
@@ -133,11 +149,38 @@ impl Session {
             anyhow::bail!("重放包（counter={counter}）");
         }
         self.received = self.received.saturating_add(1);
-        self.last_active = Instant::now();
-        self.last_recv = Instant::now();
-        self.sent_since_recv = 0;
-        self.keepalive_due = self.last_recv + keepalive_gap();
+        self.heard(is_data(&out[..n]));
         Ok(n)
+    }
+
+    /// 收到了对端的合法包（可能是同一对端的另一把会话密钥收到的）
+    fn heard(&mut self, data: bool) {
+        let now = Instant::now();
+        self.last_recv = now;
+        self.sent_since_recv = 0;
+        self.unanswered_since = None;
+        if data {
+            self.last_active = now;
+            self.last_data_recv = Some(now);
+            self.keepalive_due = now + keepalive_gap();
+        }
+    }
+
+    /// 静默久到 NAT 映射可能已经回收：发包的同时应该并行重新打洞。
+    /// 返回 `true` 时记下时间，3 秒内不再重复。
+    pub fn take_stale(&mut self) -> bool {
+        let stale = self.last_recv.elapsed() >= STALE_AFTER
+            && self.refreshed.is_none_or(|t| t.elapsed() >= SUSPECT_AFTER);
+        if stale {
+            self.refreshed = Some(Instant::now());
+        }
+        stale
+    }
+
+    /// 正在因静默过久重新打洞，且旧路径还没有任何回应。
+    pub fn repunching(&self) -> bool {
+        self.refreshed
+            .is_some_and(|t| t.elapsed() < SUSPECT_AFTER && self.last_recv < t)
     }
 
     /// 对端在另一个地址上成功解出了包：就地更新端点（漫游）。
@@ -155,7 +198,7 @@ impl Session {
     /// 判据是「上一次发比上一次收更早」——发完之后又收到了，就说明对端在回话，
     /// 不需要我们保活。
     pub fn needs_keepalive(&self, now: Instant) -> bool {
-        self.last_send <= self.last_recv && now >= self.keepalive_due
+        self.last_data_recv.is_some_and(|d| self.last_send <= d) && now >= self.keepalive_due
     }
 
     /// 发了数据却很久没收到任何包：链路多半是黑洞，丢掉会话让下个包重新握手。
@@ -163,7 +206,9 @@ impl Session {
     /// 阈值必须大于 [`KEEPALIVE_AFTER`]：对端收到数据后会在一秒内回空包，
     /// 正常单向流量因此永远不会触发这里。
     pub fn suspicious(&self, now: Instant) -> bool {
-        self.sent_since_recv > 0 && now.duration_since(self.last_recv) >= SUSPECT_AFTER
+        self
+            .unanswered_since
+            .is_some_and(|t| now.saturating_duration_since(t) >= SUSPECT_AFTER)
     }
 
     /// 该不该重新握手。
@@ -185,29 +230,106 @@ impl Session {
     }
 }
 
-/// 会话表。索引和公钥各建一份映射，两者指向同一个会话。
+/// 这么久没收到对端任何包，就不再相信 NAT 映射还在（常见回收时间 30 秒起）。
+pub const STALE_AFTER: Duration = Duration::from_secs(25);
+
+/// 内层载荷是不是真数据。空包或首字节版本号为 0 的是保活填充。
+pub fn is_data(plain: &[u8]) -> bool {
+    plain.first().is_some_and(|b| b >> 4 != 0)
+}
+
+/// 会话表。每个对端最多三把会话：current 用来发，previous / next 只用来收。
 #[derive(Default)]
 pub struct SessionTable {
     by_index: FxHashMap<u32, Session>,
-    by_remote: FxHashMap<[u8; 32], u32>,
+    by_remote: FxHashMap<[u8; 32], Slots>,
+}
+
+#[derive(Clone, Copy)]
+struct Slots {
+    current: u32,
+    previous: Option<u32>,
+    next: Option<u32>,
 }
 
 impl SessionTable {
-    pub fn insert(&mut self, session: Session) {
+    /// 本机发起并收到 resp 的会话：立刻启用，旧的降为 previous。
+    pub fn insert(&mut self, mut session: Session) {
+        session.initiator = true;
+        self.promote(session.remote_public, session.local_index);
+        self.by_index.insert(session.local_index, session);
+    }
+
+    /// 应答对端 init 建出的会话：对端用它发来数据之前不替换 current，
+    /// 否则重放一个旧 init 就能顶掉正在用的会话。
+    pub fn insert_responder(&mut self, session: Session) {
         let index = session.local_index;
-        let remote = session.remote_public;
-        // 同一对端只留最新一条：旧会话的密钥在换新之后就该退场
-        if let Some(old) = self.by_remote.insert(remote, index) {
-            if old != index {
-                self.by_index.remove(&old);
+        match self.by_remote.get_mut(&session.remote_public) {
+            Some(slots) => {
+                if let Some(old) = slots.next.replace(index) {
+                    self.by_index.remove(&old);
+                }
+            }
+            None => {
+                self.by_remote.insert(
+                    session.remote_public,
+                    Slots { current: index, previous: None, next: None },
+                );
             }
         }
         self.by_index.insert(index, session);
     }
 
+    fn promote(&mut self, remote: [u8; 32], index: u32) {
+        let slots = self
+            .by_remote
+            .entry(remote)
+            .or_insert(Slots { current: index, previous: None, next: None });
+        if slots.current == index {
+            return;
+        }
+        if slots.next == Some(index) {
+            slots.next = None;
+        }
+        if let Some(old) = slots.previous.replace(slots.current) {
+            self.by_index.remove(&old);
+        }
+        slots.current = index;
+    }
+
+    /// 某条会话解密成功后调用：确认 next，并让 current 知道对端还活着。
+    pub fn heard(&mut self, remote: &[u8; 32], index: u32, data: bool) {
+        let Some(slots) = self.by_remote.get(remote).copied() else {
+            return;
+        };
+        if slots.next == Some(index) {
+            self.promote(*remote, index);
+        } else if slots.current != index {
+            if let Some(cur) = self.by_index.get_mut(&slots.current) {
+                cur.heard(data);
+            }
+        }
+    }
+
+    /// 该提前重协商的会话（本机发起、到龄、最近还有数据）。
+    pub fn due_rekey(&self) -> Vec<([u8; 32], SocketAddr)> {
+        self.current()
+            .filter(|s| s.initiator && s.needs_rekey() && s.idle_for() < SUSPECT_AFTER)
+            .map(|s| (s.remote_public, s.endpoint))
+            .collect()
+    }
+
+    pub fn endpoints(&self) -> Vec<([u8; 32], SocketAddr)> {
+        self.current().map(|s| (s.remote_public, s.endpoint)).collect()
+    }
+
+    fn current(&self) -> impl Iterator<Item = &Session> {
+        self.by_remote.values().filter_map(|s| self.by_index.get(&s.current))
+    }
+
     /// 这个对端现在有没有**还能发包**的会话。`None` = 没有会话。
     pub fn usable(&self, remote: &[u8; 32]) -> Option<bool> {
-        let index = *self.by_remote.get(remote)?;
+        let index = self.by_remote.get(remote)?.current;
         self.by_index.get(&index).map(|s| !s.expired_for_send())
     }
 
@@ -221,62 +343,55 @@ impl SessionTable {
     }
 
     pub fn by_remote(&mut self, remote: &[u8; 32]) -> Option<&mut Session> {
-        let index = *self.by_remote.get(remote)?;
+        let index = self.by_remote.get(remote)?.current;
         self.by_index.get_mut(&index)
     }
 
-    pub fn remove_index(&mut self, index: u32) {
-        if let Some(s) = self.by_index.remove(&index) {
-            if self.by_remote.get(&s.remote_public) == Some(&index) {
-                self.by_remote.remove(&s.remote_public);
+    /// 摘掉这个对端的全部会话。
+    pub fn remove_remote(&mut self, remote: &[u8; 32]) {
+        if let Some(s) = self.by_remote.remove(remote) {
+            for i in [Some(s.current), s.previous, s.next].into_iter().flatten() {
+                self.by_index.remove(&i);
             }
         }
     }
 
-    /// 挑出需要保活 / 判定可疑的会话，并直接丢掉可疑的那些。
-    ///
-    /// 返回 `(需要补空包的端点, 丢掉了几条可疑会话)`。丢掉之后下个内层包会重新
-    /// 握手——握手包本身就是探针，所以不需要单独的「重打洞」路径。
     pub fn maintain(&mut self, now: Instant) -> (Vec<(SocketAddr, [u8; 32])>, usize) {
-        let keepalive: Vec<(SocketAddr, [u8; 32])> = self
-            .by_index
-            .values()
+        let keepalive = self
+            .current()
             .filter(|s| s.needs_keepalive(now))
             .map(|s| (s.endpoint, s.remote_public))
             .collect();
-
-        let suspect: Vec<u32> = self
-            .by_index
-            .values()
+        let suspect: Vec<[u8; 32]> = self
+            .current()
             .filter(|s| s.suspicious(now))
-            .map(|s| s.local_index)
+            .map(|s| s.remote_public)
             .collect();
-        for index in &suspect {
-            self.remove_index(*index);
+        for remote in &suspect {
+            self.remove_remote(remote);
         }
         (keepalive, suspect.len())
     }
 
     /// 丢掉空闲太久的会话（不检测、不保活，下次有包再握）。
     pub fn drop_idle(&mut self, idle: Duration) -> usize {
-        let stale: Vec<u32> = self
-            .by_index
-            .values()
+        let stale: Vec<[u8; 32]> = self
+            .current()
             .filter(|s| s.idle_for() >= idle)
-            .map(|s| s.local_index)
+            .map(|s| s.remote_public)
             .collect();
-        for index in &stale {
-            self.remove_index(*index);
+        for remote in &stale {
+            self.remove_remote(remote);
         }
         stale.len()
     }
 
     pub fn len(&self) -> usize {
-        self.by_index.len()
+        self.by_remote.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.by_index.is_empty()
+        self.by_remote.is_empty()
     }
 
     /// 找到一个「可用且不撞号」的本地索引。
@@ -439,8 +554,11 @@ mod tests {
 
         assert_eq!(table.len(), 1, "同一对端只保留最新一条");
         assert!(table.by_remote(b.public()).is_some());
-        assert!(table.by_index(idx1).is_none(), "旧索引已退场");
+        assert!(table.by_index(idx1).is_some(), "上一把保留着收在途包");
         assert!(table.by_index(idx2).is_some());
+        let idx3 = table.fresh_index();
+        table.insert(Session::new(idx3, 1, *b.public(), endpoint(), build()));
+        assert!(table.by_index(idx1).is_none(), "第三把进来，最老的退场");
     }
 
     #[test]

@@ -125,30 +125,6 @@ pub struct SessionConfig {
     pub idle_timeout: Option<Duration>,
     /// 注册时拿到的成员列表
     pub peers: Vec<PeerInfo>,
-    /// 事件源怎么选。
-    pub ws_mode: WsMode,
-}
-
-/// 事件源的选择。
-///
-/// 协议 v2 起事件**只能**由 WebSocket 推送：轮询（`/v1/events`）连同 3/20/60
-/// 三档一起删除了。这个枚举只为兼容旧配置而保留——`Never` 会被当成
-/// "长连接不可用"处理并给出提示，而不是真的去轮询。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WsMode {
-    /// 自动（默认）。和 `Always` 行为一致：连不上就按退避重连。
-    Auto,
-    /// 强制长连接。
-    Always,
-    /// 旧配置里的"只用轮询"。v2 已无轮询，按长连接运行并提示用户。
-    Never,
-}
-
-impl WsMode {
-    /// 这个节点要不要起长连接。只有唯一的例外是旧配置写了 `poll`。
-    pub(crate) fn wants_ws(self) -> bool {
-        !matches!(self, WsMode::Never)
-    }
 }
 
 /// 后台 WS 任务往主循环送的东西。
@@ -156,6 +132,9 @@ pub(crate) enum WsFeed {
     Event(Event),
     /// 连上了：主循环据此清空失败计数。
     Online,
+    /// 撮合应答（只有 v2 控制面用）
+    ConnectOk(serde_json::Value),
+    ConnectError { req: Option<i64>, error: String },
     /// 连接坏了或握不上手，附带原因；任务自己会按退避重连。
     Down(String),
     /// 服务端明确说"没有 Durable Object"（HTTP 501）：一次就该降级，
@@ -194,10 +173,12 @@ async fn ws_feed(
     identity: Identity,
     mut since: i64,
     tx: tokio::sync::mpsc::Sender<WsFeed>,
+    caps: &'static [&'static str],
+    mut cmds: tokio::sync::mpsc::Receiver<serde_json::Value>,
 ) {
     let mut backoff = Duration::from_secs(1);
     loop {
-        match WsLink::open(&client, &identity, since, &[]).await {
+        match WsLink::open(&client, &identity, since, caps).await {
             Ok(mut link) => {
                 let opened = Instant::now();
                 // 握手时服务端会把游标钳到它当前的最大 seq（数据被重建、换引擎时
@@ -206,8 +187,19 @@ async fn ws_feed(
                 // 只会在每次重连时把这些事件当"已处理"跳过。
                 since = link.cursor();
                 let _ = tx.try_send(WsFeed::Online);
+                // 断线期间排队的请求已经过期
+                while cmds.try_recv().is_ok() {}
                 loop {
-                    match link.next().await {
+                    let item = tokio::select! {
+                        item = link.next() => item,
+                        Some(cmd) = cmds.recv() => {
+                            match link.request(&cmd).await {
+                                Ok(()) => continue,
+                                Err(e) => WsItem::Down(format!("{e:#}")),
+                            }
+                        }
+                    };
+                    match item {
                         WsItem::Event(event) => {
                             // 队列满说明主循环一时没跟上：这条不推进游标，重连时服务端会补发。
                             // 不能在这里 await——阻塞住就收不到 pong，服务端会把我们判成离线。
@@ -225,12 +217,12 @@ async fn ws_feed(
                                 Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
                             }
                         }
-                        // 第一步撮合仍走 HTTP，socket 上的这几种应答只记日志
                         WsItem::ConnectOk(reply) => {
-                            tracing::debug!("[ws] 收到 connect_ok：{reply}");
+                            let _ = tx.try_send(WsFeed::ConnectOk(reply));
                         }
                         WsItem::ConnectError { req, error, detail } => {
                             tracing::debug!("[ws] 撮合失败 req={req:?} {error}：{detail}");
+                            let _ = tx.try_send(WsFeed::ConnectError { req, error });
                         }
                         WsItem::ResumeOk(cursor) => {
                             tracing::debug!("[ws] resume 已补齐到 {cursor}");
@@ -291,6 +283,7 @@ async fn ws_feed(
 pub(crate) struct WsRun {
     pub(crate) rx: tokio::sync::mpsc::Receiver<WsFeed>,
     task: tokio::task::JoinHandle<()>,
+    cmds: tokio::sync::mpsc::Sender<serde_json::Value>,
 }
 
 impl Drop for WsRun {
@@ -301,9 +294,33 @@ impl Drop for WsRun {
 }
 
 pub(crate) fn start_ws(client: &SignalClient, identity: &Identity, since: i64) -> WsRun {
+    start_ws_with(client, identity, since, &[])
+}
+
+pub(crate) fn start_ws_with(
+    client: &SignalClient,
+    identity: &Identity,
+    since: i64,
+    caps: &'static [&'static str],
+) -> WsRun {
     let (tx, rx) = tokio::sync::mpsc::channel::<WsFeed>(64);
-    let task = tokio::spawn(ws_feed(client.clone(), identity.clone(), since, tx));
-    WsRun { rx, task }
+    let (cmds, cmd_rx) = tokio::sync::mpsc::channel(32);
+    let task = tokio::spawn(ws_feed(
+        client.clone(),
+        identity.clone(),
+        since,
+        tx,
+        caps,
+        cmd_rx,
+    ));
+    WsRun { rx, task, cmds }
+}
+
+impl WsRun {
+    /// 排队一条上行消息；队列满或任务已退出返回 `false`。
+    pub(crate) fn request(&self, payload: serde_json::Value) -> bool {
+        self.cmds.try_send(payload).is_ok()
+    }
 }
 
 struct PeerState {
@@ -887,7 +904,6 @@ impl Session {
             wanted_ip,
             idle_timeout,
             peers: initial,
-            ws_mode,
         } = self.config;
 
         {
@@ -916,19 +932,9 @@ impl Session {
         // 休眠起始时刻：满 60 秒断长连接
         let mut sleeping_since: Option<Instant> = None;
 
-        // 事件源只有长连接，所以无条件起一条。
-        if ws_mode.wants_ws() {
-            self.notify
-                .say("· 信令走 WebSocket 长连接（事件由服务端推送）");
-        } else {
-            // 旧配置写了 signal.transport = poll。v2 没有轮询了，
-            // 仍然按长连接跑，但要说清楚这不是它要的行为。
-            self.notify.say(
-                "⚠ 配置里写的是轮询（signal.transport = poll），但协议 v2 起事件只能由长连接推送",
-            );
-            self.notify
-                .say("  已按长连接运行；把它改回 ws 或 auto 可以消掉这条提示。");
-        }
+        // 事件源只有长连接
+        self.notify
+            .say("· 信令走 WebSocket 长连接（事件由服务端推送）");
 
         let mut last_register = Instant::now();
         let mut last_renew = Instant::now();
@@ -968,7 +974,7 @@ impl Session {
 
             // 0) 到点就（重新）试长连接：服务端不支持时的探测退避到点、或者休眠被唤醒。
             //    休眠期间不重连——刚为省电断开的连接不能立刻又建回来。
-            if ws_run.is_none() && ws_mode.wants_ws() && !sleeping {
+            if ws_run.is_none() && !sleeping {
                 let due = ws_retry_at.is_none_or(|t| Instant::now() >= t);
                 if due {
                     // 从 cursor 续上：断线期间攒的事件由服务端按 since 补发一次
@@ -1061,6 +1067,8 @@ impl Session {
                                 );
                                 return;
                             }
+                            // v1 撮合走 HTTP，不会收到
+                            WsFeed::ConnectOk(_) | WsFeed::ConnectError { .. } => {}
                             WsFeed::Superseded => {
                                 // 另一条连接用了同一个身份：继续跑只会两边互相踢
                                 self.notify.say(
@@ -2114,15 +2122,6 @@ pub fn token_rejected(error: &anyhow::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// v2 起事件源只有一个：三档轮询连同它的降级判据都删了。
-    /// 旧配置写 `poll` 仍会被读进来，但按长连接跑（`Never` 只影响提示语）。
-    #[test]
-    fn ws_is_the_only_event_source() {
-        assert!(WsMode::Auto.wants_ws());
-        assert!(WsMode::Always.wants_ws());
-        assert!(!WsMode::Never.wants_ws());
-    }
 
     #[test]
     fn only_dialable_candidates_are_reported() {

@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::identity::{Identity, NodeId};
-use crate::session::{start_ws, token_rejected, Notify, WsFeed};
+use crate::session::{start_ws_with, token_rejected, Notify, WsFeed};
 use crate::signal::client::{Event, PeerInfo, SignalClient};
 use crate::stun::{self, NatKind};
 use crate::wire::dir::{Directory, PeerRecord, SharedDirectory};
@@ -32,6 +32,14 @@ const REGISTER_EVERY: Duration = Duration::from_secs(7200);
 const REGISTER_RETRY_MAX: Duration = Duration::from_secs(600);
 /// 多久重新问一次 STUN（映射可能被 NAT 提前回收）。
 const STUN_EVERY: Duration = Duration::from_secs(600);
+/// 打洞前映射超过这个岁数就重新问一次 STUN（NAT 的 UDP 映射常在 30 秒回收）
+const STUN_FRESH: Duration = Duration::from_secs(20);
+/// 同一对端两次撮合的最小间隔（服务端限 2 秒）
+const WAKE_GAP: Duration = Duration::from_millis(2500);
+/// 唤醒路径上的 STUN 不能久等
+const WAKE_STUN_TIMEOUT: Duration = Duration::from_millis(500);
+/// WS 撮合这么久没应答就改走一次 HTTP
+const CONNECT_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 /// 单次 STUN 探测等多久。
 const STUN_TIMEOUT: Duration = Duration::from_millis(1500);
 /// 没有事件时的主循环节拍：有对端没连上就快一点，其余慢一点。
@@ -49,7 +57,6 @@ pub struct RunnerConfig {
     pub net: Option<crate::route::Cidr>,
     pub wanted_ip: Option<Ipv4Addr>,
     pub peers: Vec<PeerInfo>,
-    pub ws_mode: crate::session::WsMode,
     /// 数据面端点（隧道 socket）
     pub wire: Arc<WirePeer>,
     /// pump 用的摊平映射
@@ -94,7 +101,6 @@ impl Runner {
             net,
             wanted_ip,
             peers: initial,
-            ws_mode,
             wire,
             routes,
             dir,
@@ -114,7 +120,7 @@ impl Runner {
         }
 
         let mut cursor: i64 = 0;
-        let mut ws_run = Some(start_ws(&client, &identity, cursor));
+        let mut ws_run = Some(start_ws_with(&client, &identity, cursor, &["lazy"]));
         let mut ws_up = false;
         let mut ws_retry_at: Option<Instant> = None;
         let mut ws_retry_delay = WS_RETRY;
@@ -129,20 +135,28 @@ impl Runner {
         let mut announce_next = false;
         let mut force_register = false;
         let mut old_peers_notified = false;
+        let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel::<[u8; 32]>(64);
+        wire.set_waker(wake_tx);
+        if let Some(net) = net {
+            wire.set_tunnel_net(net);
+        }
+        let mut woken: Vec<[u8; 32]> = Vec::new();
+        let mut last_wake: std::collections::HashMap<[u8; 32], Instant> = Default::default();
+        let mut waking = false;
+        let mut netwatch = crate::netwatch::NetWatch::start();
+        let mut net_changed = false;
+        let mut announce_addrs = false;
+        let mut seen_addrs = candidates_of(&wire, None);
+        let mut next_req: i64 = 0;
+        // req → 正在等 WS 应答的撮合
+        let mut asked: std::collections::HashMap<i64, Asked> = Default::default();
         // select 里醒来拿到的那一条，下一轮开头必须处理（不处理等于丢事件）
         let mut pending: Option<WsFeed> = None;
-
-        if !ws_mode.wants_ws() {
-            notify.say(
-                "⚠ 配置里写的是轮询（signal.transport = poll），但协议 v2 起事件只能由长连接推送",
-            );
-            notify.say("  已按长连接运行；把它改回 ws 或 auto 可以消掉这条提示。");
-        }
 
         while !self.stop.load(Ordering::Relaxed) {
             // 0) 长连接需要时重建（服务端没有 DO 时按长退避探测）
             if ws_run.is_none() && !ws_retry_at.is_some_and(|t| Instant::now() < t) {
-                ws_run = Some(start_ws(&client, &identity, cursor));
+                ws_run = Some(start_ws_with(&client, &identity, cursor, &["lazy"]));
             }
 
             // 1) 掏空事件队列
@@ -160,9 +174,40 @@ impl Runner {
                         if event.seq > cursor {
                             cursor = event.seq;
                         }
-                        on_event(&event, net, &dir, &routes, &wire);
+                        // 对端要打洞：我方映射可能早过期了，顺手刷新
+                        if on_event(&event, net, &dir, &routes, &wire)
+                            && last_stun.elapsed() >= STUN_FRESH
+                        {
+                            last_stun = Instant::now() - STUN_EVERY;
+                        }
+                    }
+                    WsFeed::ConnectOk(value) => {
+                        let ask = value["req"].as_i64().and_then(|req| asked.remove(&req));
+                        if let (Some(ask), Ok(reply)) = (
+                            ask,
+                            serde_json::from_value::<crate::signal::client::ConnectReply>(value),
+                        ) {
+                            apply_reply(&ask, reply.socket_addrs(), &dir, &routes, &wire);
+                        }
+                    }
+                    WsFeed::ConnectError { req, error } => {
+                        // 对端离线、限频等：HTTP 重试结果也一样，直接放弃
+                        if req.and_then(|req| asked.remove(&req)).is_some() {
+                            tracing::debug!("[runner] 撮合失败：{error}");
+                        }
                     }
                     WsFeed::Online => {
+                        if std::mem::take(&mut announce_addrs) {
+                            let update = serde_json::json!({
+                                "t": "update",
+                                "candidates": candidates_of(&wire, public),
+                            });
+                            if let Some(run) = ws_run.as_ref() {
+                                run.request(update);
+                            }
+                            last_wake.clear();
+                            wire.repunch_all().await;
+                        }
                         if !ws_up {
                             ws_up = true;
                             tracing::info!("[runner] 信令长连接已建立");
@@ -223,12 +268,52 @@ impl Runner {
                 }
             }
 
+            while let Ok(key) = wake_rx.try_recv() {
+                woken.push(key);
+            }
+            if !woken.is_empty() && last_stun.elapsed() >= STUN_FRESH {
+                last_stun = Instant::now() - STUN_EVERY;
+                waking = true;
+            }
+
+            if std::mem::take(&mut net_changed) {
+                // 一次切网会连着来好几条通知，等它们落定
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let now = candidates_of(&wire, None);
+                let obs = wire.stun_probe(&stun_servers, WAKE_STUN_TIMEOUT).await;
+                let mapped = obs
+                    .iter()
+                    .map(|(_, m)| *m)
+                    .find(|a| a.is_ipv4());
+                if now != seen_addrs || (mapped.is_some() && mapped != public) {
+                    seen_addrs = now;
+                    public = mapped.or(public);
+                    last_stun = Instant::now();
+                    notify.say("网络有变化，已上报新地址");
+                    // 旧长连接绑在旧地址上，多半已经半死：丢掉重建，连上后再上报和打洞
+                    ws_run = None;
+                    ws_up = false;
+                    ws_retry_at = None;
+                    announce_addrs = true;
+                    // 上面发出的唤醒下一轮立刻处理
+                    continue;
+                }
+            }
+
             // 2) 定期重新问 STUN：映射可能被 NAT 提前回收，换了就要重报
             if last_stun.elapsed() >= STUN_EVERY {
                 last_stun = Instant::now();
-                let obs = wire.stun_probe(&stun_servers, STUN_TIMEOUT).await;
+                let limit = if std::mem::take(&mut waking) {
+                    WAKE_STUN_TIMEOUT
+                } else {
+                    STUN_TIMEOUT
+                };
+                let obs = wire.stun_probe(&stun_servers, limit).await;
                 if !obs.is_empty() {
-                    nat = stun::classify(&obs);
+                    // 只回来一个时判不出类型，保留上次的
+                    if obs.len() > 1 || nat == stun::classify(&[]) {
+                        nat = stun::classify(&obs);
+                    }
                     let fresh = obs
                         .iter()
                         .map(|(_, mapped)| *mapped)
@@ -344,6 +429,51 @@ impl Runner {
                 }
             }
 
+            // 撮合放在 STUN 和登记之后：对端拿到的是我方最新地址
+            for key in woken.drain(..) {
+                if last_wake.get(&key).is_some_and(|t| t.elapsed() < WAKE_GAP) {
+                    continue;
+                }
+                let target = {
+                    let guard = dir.read().unwrap_or_else(|e| e.into_inner());
+                    guard.ip_of(&key).and_then(|ip| {
+                        let id = crate::identity::NodeId::parse(&guard.get(&ip)?.node_id)?;
+                        Some((ip, id))
+                    })
+                };
+                let Some((ip, target)) = target else { continue };
+                last_wake.insert(key, Instant::now());
+                next_req += 1;
+                let ask = Asked {
+                    key,
+                    ip,
+                    target,
+                    at: Instant::now(),
+                };
+                let request = serde_json::json!({
+                    "t": "connect",
+                    "req": next_req,
+                    "target": ask.target.to_string(),
+                    "candidates": candidates_of(&wire, public),
+                });
+                if ws_up && ws_run.as_ref().is_some_and(|w| w.request(request)) {
+                    asked.insert(next_req, ask);
+                } else {
+                    connect_over_http(ask, &client, &identity, &dir, &routes, &wire);
+                }
+            }
+            // WS 没应答（半开连接等）：退回一次 HTTP
+            let late: Vec<i64> = asked
+                .iter()
+                .filter(|(_, a)| a.at.elapsed() >= CONNECT_REPLY_TIMEOUT)
+                .map(|(req, _)| *req)
+                .collect();
+            for req in late {
+                if let Some(ask) = asked.remove(&req) {
+                    connect_over_http(ask, &client, &identity, &dir, &routes, &wire);
+                }
+            }
+
             // 4) 等下一轮：事件来了立刻醒，否则按「有没有对端还没连上」选节拍
             let period = if any_peer_unconnected(&wire, &dir).await {
                 TICK_ACTIVE
@@ -353,6 +483,14 @@ impl Runner {
             let closed = match ws_run.as_mut() {
                 Some(run) => tokio::select! {
                     _ = tokio::time::sleep(period) => false,
+                    _ = netwatch.changed() => {
+                        net_changed = true;
+                        false
+                    }
+                    Some(key) = wake_rx.recv() => {
+                        woken.push(key);
+                        false
+                    }
                     item = run.rx.recv() => {
                         match item {
                             Some(item) => {
@@ -366,7 +504,11 @@ impl Runner {
                     }
                 },
                 None => {
-                    tokio::time::sleep(period).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(period) => {}
+                        Some(key) = wake_rx.recv() => woken.push(key),
+                        _ = netwatch.changed() => net_changed = true,
+                    }
                     false
                 }
             };
@@ -381,6 +523,66 @@ impl Runner {
     }
 }
 
+struct Asked {
+    key: [u8; 32],
+    ip: std::net::Ipv4Addr,
+    target: crate::identity::NodeId,
+    at: Instant,
+}
+
+/// 撮合应答：记下对端此刻的地址并朝它握手。
+fn apply_reply(
+    ask: &Asked,
+    addrs: Vec<SocketAddr>,
+    dir: &SharedDirectory,
+    routes: &SharedRoutes,
+    wire: &Arc<WirePeer>,
+) {
+    if addrs.is_empty() {
+        return;
+    }
+    {
+        let mut guard = dir.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get(&ask.ip) {
+            let rec = PeerRecord {
+                node_id: entry.node_id.clone(),
+                name: entry.name.clone(),
+                pubkey: Some(entry.pubkey),
+                virtual_ip: ask.ip,
+                candidates: addrs.iter().map(ToString::to_string).collect(),
+                online: true,
+            };
+            guard.upsert(&rec);
+        }
+        sync_routes(&guard, routes);
+    }
+    let (wire, key) = (wire.clone(), ask.key);
+    // 旧会话可能还在（映射过期后的刷新），所以无条件发
+    tokio::spawn(async move {
+        if let Err(e) = wire.connect(key, &addrs).await {
+            tracing::debug!("[runner] 握手失败：{e:#}");
+        }
+    });
+}
+
+fn connect_over_http(
+    ask: Asked,
+    client: &SignalClient,
+    identity: &Identity,
+    dir: &SharedDirectory,
+    routes: &SharedRoutes,
+    wire: &Arc<WirePeer>,
+) {
+    let (client, identity) = (client.clone(), identity.clone());
+    let (dir, routes, wire) = (dir.clone(), routes.clone(), wire.clone());
+    tokio::spawn(async move {
+        match client.connect(&identity, &ask.target).await {
+            Ok(reply) => apply_reply(&ask, reply.socket_addrs(), &dir, &routes, &wire),
+            Err(e) => tracing::debug!("[runner] 撮合失败：{e:#}"),
+        }
+    });
+}
+
 /// 处理一条事件。v2 只关心「对端是谁、地址是多少」。
 fn on_event(
     event: &Event,
@@ -388,12 +590,12 @@ fn on_event(
     dir: &SharedDirectory,
     routes: &SharedRoutes,
     wire: &Arc<WirePeer>,
-) {
+) -> bool {
     match event.kind.as_str() {
         // 对端上线 / 换地址：更新目录。建连不靠这个——来包时 pump 按目录直接握手。
         "peer_online" | "punch_info" => {
             let Some(rec) = record_from_event(event, net) else {
-                return;
+                return false;
             };
             let changed = {
                 let mut guard = dir.write().unwrap_or_else(|e| e.into_inner());
@@ -411,38 +613,43 @@ fn on_event(
         // 就是这个意思。
         "punch_request" => {
             let Some(rec) = record_from_event(event, net) else {
-                return;
+                return false;
             };
-            let Some(key) = rec.pubkey else { return };
-            let endpoints: Vec<SocketAddr> = rec
+            // 事件不带公钥：只认目录里（注册时验过签）的那把
+            let (key, known) = {
+                let guard = dir.read().unwrap_or_else(|e| e.into_inner());
+                match guard.get(&rec.virtual_ip) {
+                    Some(e) if e.node_id == rec.node_id => (e.pubkey, e.candidates.clone()),
+                    _ => return false,
+                }
+            };
+            // 事件里的地址是此刻的，排在前面；目录里的兜底
+            let mut endpoints: Vec<SocketAddr> = rec
                 .candidates
                 .iter()
                 .filter_map(|c| c.trim().parse().ok())
                 .collect();
-            // 目录里已经有更全的候选时以目录为准（事件可能只有一半）
-            let endpoints = {
-                let guard = dir.read().unwrap_or_else(|e| e.into_inner());
-                match guard.get(&rec.virtual_ip) {
-                    Some(e) if !e.candidates.is_empty() => e.candidates.clone(),
-                    _ => endpoints,
+            for addr in known {
+                if !endpoints.contains(&addr) {
+                    endpoints.push(addr);
                 }
-            };
+            }
             if endpoints.is_empty() {
-                return;
+                return false;
             }
             let wire = wire.clone();
+            // 不用 ensure_connected：对端要求打洞时即使我方还有旧会话也要发包开孔，
+            // 而且这里不能再反过来触发撮合
             tokio::spawn(async move {
-                // 1 秒节流由 ensure_connected 自己做
-                if let Err(e) = wire
-                    .ensure_connected(key, &endpoints, Duration::from_secs(1))
-                    .await
-                {
+                if let Err(e) = wire.connect(key, &endpoints).await {
                     tracing::debug!("[runner] 应答撮合失败：{e:#}");
                 }
             });
+            return true;
         }
         _ => {}
     }
+    false
 }
 
 /// 有在线、但还没有会话的对端吗（只用来选定时器节拍，不影响正确性）。
@@ -498,11 +705,18 @@ fn record_from_event(event: &Event, net: Option<crate::route::Cidr>) -> Option<P
             .or_else(|| event.str("from_name"))
             .unwrap_or("")
             .to_string(),
-        pubkey: event.str("x25519").and_then(parse_key),
+        pubkey: verified_key(event, &node_id.to_string()),
         virtual_ip: ip,
         candidates: event.strings("candidates").to_vec(),
         online: true,
     })
+}
+
+/// 事件里的 X25519 公钥只有带着能验过的绑定签名才采用。
+fn verified_key(event: &Event, node_id: &str) -> Option<[u8; 32]> {
+    let key = parse_key(event.str("x25519")?)?;
+    let (ed, sig) = (event.str("pubkey")?, event.str("xsig")?);
+    (!ed.is_empty() && !sig.is_empty() && binding_ok(node_id, ed, &key, sig)).then_some(key)
 }
 
 fn parse_key(text: &str) -> Option<[u8; 32]> {
@@ -607,6 +821,8 @@ fn candidates_of(wire: &WirePeer, public: Option<SocketAddr>) -> Vec<String> {
             out.push(addr.to_string());
         }
     }
+    // TUN 起来后本机地址里会多出虚拟地址，报出去会让对端把握手发进隧道
+    out.retain(|c| !c.parse().is_ok_and(|a| wire.in_tunnel(&a)));
     out.sort();
     out.dedup();
     out

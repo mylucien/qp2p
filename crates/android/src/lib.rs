@@ -107,14 +107,6 @@ fn auto_listen_port(target_port: u16, used: &[LanMap]) -> u16 {
     port
 }
 
-fn ws_mode_of(raw: Option<&str>) -> qp2p_core::session::WsMode {
-    match raw.unwrap_or("auto").trim().to_lowercase().as_str() {
-        "ws" | "websocket" => qp2p_core::session::WsMode::Always,
-        "poll" | "http" => qp2p_core::session::WsMode::Never,
-        _ => qp2p_core::session::WsMode::Auto,
-    }
-}
-
 /// 按界面选择算休眠档位：保持在线 = 永不断链；否则 0 当作默认 10 分钟。
 fn idle_timeout(keep_online: bool, idle_secs: u64) -> Option<Duration> {
     if keep_online {
@@ -170,9 +162,6 @@ pub struct StartConfig {
     /// UPnP 端口映射。默认开（手机在家庭 WiFi 下最常用）；关掉时只少一个候选。
     #[serde(default)]
     pub upnp: Option<bool>,
-    /// 信令传输：`auto`（默认）/ `ws` / `poll`。
-    #[serde(default)]
-    pub signal_transport: Option<String>,
     /// 单流接收窗口（字节）。不填 = auto：按物理内存分级（< 1 GB 用 1 MB）。
     #[serde(default)]
     pub window: Option<u32>,
@@ -220,8 +209,6 @@ struct Prepared {
     idle: Option<Duration>,
     /// 局域网共享映射表；空 = 不开放
     lan_share: Vec<LanMap>,
-    /// 信令传输方式
-    ws_mode: qp2p_core::session::WsMode,
 }
 
 static PREPARED: OnceLock<Mutex<Option<Prepared>>> = OnceLock::new();
@@ -397,7 +384,6 @@ pub fn prepare(config: StartConfig) -> Result<PreparedInfo> {
     // 也不会进入休眠，长连接自然一直挂着。关掉时才按选定的档位休眠。
     let idle = idle_timeout(config.keep_online, config.idle_secs);
     let enable_upnp = config.upnp.unwrap_or(true);
-    let ws_mode = ws_mode_of(config.signal_transport.as_deref());
     let lan_share = resolve_lan_share(&config.lan_share);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -488,7 +474,6 @@ pub fn prepare(config: StartConfig) -> Result<PreparedInfo> {
         mtu,
         idle,
         lan_share,
-        ws_mode,
     };
     let info = PreparedInfo::from_prepared(&prepared, &cidr);
 
@@ -522,7 +507,6 @@ pub fn start(fd: i32) -> Result<()> {
         mtu,
         idle,
         lan_share,
-        ws_mode,
     } = prepared;
 
     log(&format!(
@@ -583,7 +567,6 @@ pub fn start(fd: i32) -> Result<()> {
                 peers,
                 // 手机按流量计费：长连接能省 80% 的信令请求，休眠满 60 秒会自动断开。
                 // 界面可选 auto / ws / poll，默认 auto：连不上（旧服务端）会自己退回轮询。
-                ws_mode,
             },
             engine.clone(),
             Some(mesh.clone()),
@@ -920,23 +903,13 @@ mod tests {
     }
 
     #[test]
-    fn unknown_transport_falls_back_to_auto() {
-        use qp2p_core::session::WsMode;
-        assert_eq!(ws_mode_of(None), WsMode::Auto);
-        assert_eq!(ws_mode_of(Some("WS")), WsMode::Always);
-        assert_eq!(ws_mode_of(Some("poll")), WsMode::Never);
-        assert_eq!(ws_mode_of(Some("nonsense")), WsMode::Auto);
-    }
-
-    #[test]
     fn advanced_settings_are_optional() {
         let cfg: StartConfig = serde_json::from_str(
             r#"{"worker":"https://w.dev","token":"t","upnp":false,
-                "signal_transport":"ws","lan_share":["192.168.1.1:80"]}"#,
+                "lan_share":["192.168.1.1:80"]}"#,
         )
         .unwrap();
         assert_eq!(cfg.upnp, Some(false));
-        assert_eq!(cfg.signal_transport.as_deref(), Some("ws"));
         assert_eq!(cfg.lan_share.len(), 1, "旧写法的字符串条目仍然要收下");
         assert!(matches!(
             cfg.lan_share[0],
@@ -947,7 +920,6 @@ mod tests {
         let old: StartConfig =
             serde_json::from_str(r#"{"worker":"https://w.dev","token":"t"}"#).unwrap();
         assert_eq!(old.upnp, None, "不传就是默认开");
-        assert!(old.signal_transport.is_none());
         assert!(old.lan_share.is_empty(), "不传等于不开放局域网");
     }
 }

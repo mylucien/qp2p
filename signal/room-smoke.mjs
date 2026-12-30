@@ -190,8 +190,9 @@ const purgeNet = { v: 1, id: "cfg", name: "new-name", cidr: "10.70.0.0/16", rev:
 const p1 = await r2.fetch(req("POST", "/i/purge", { headers: { "x-qp2p-net": JSON.stringify(purgeNet) }, body: {} }));
 const p2 = await r2.fetch(req("POST", "/i/purge", { headers: { "x-qp2p-net": JSON.stringify(purgeNet) }, body: {} }));
 check("删网后再次 /i/purge 仍然成功（幂等）", p1.status === 200 && p2.status === 200, [p1.status, p2.status]);
-const afterPurge = await r2.fetch(req("GET", "/i/events?node_id=0&since=0", {
+const afterPurge = await r2.fetch(req("POST", "/i/connect", {
   headers: { "x-qp2p-net": JSON.stringify(purgeNet) },
+  body: {},
 }));
 const afterPurgeBody = await afterPurge.json();
 check(

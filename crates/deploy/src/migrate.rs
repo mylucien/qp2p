@@ -62,6 +62,13 @@ pub const CHAIN: &[Step] = &[
         tag: "v8",
         new_sqlite_classes: &[],
     },
+    // v9：禁用轮询接口（删 `/i/events`）、lazy 客户端（presence/punch_request
+    // 可不落库）、WS connect 携带新候选、superseded 半开连接标记。DO 内逻辑，
+    // 必须推进标签重建实例。
+    Step {
+        tag: "v9",
+        new_sqlite_classes: &[],
+    },
 ];
 
 /// 链条上最新的标签。

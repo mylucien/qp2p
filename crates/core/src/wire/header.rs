@@ -37,6 +37,36 @@ pub fn type_mask(network_id: &str) -> [u8; TYPE_LEN] {
 }
 
 /// 把明文类型写进 `out[0..4]`（带掩码）。
+/// 每包一变的头部掩码：用包尾 16 字节（AEAD 标签或 mac1，本身就像随机数）
+/// 加网络密钥派生，盖住前 16 字节。类型、索引、计数器在线上都看不出规律。
+/// 再调用一次即还原。短于 32 字节的包原样不动。
+#[derive(Clone)]
+pub struct Cloak(blake2::Blake2s256);
+
+impl Cloak {
+    pub fn new(network_id: &str, psk: Option<&[u8; 32]>) -> Self {
+        let mut h = blake2::Blake2s256::new();
+        h.update(b"qp2p-hdr-v2|");
+        h.update(psk.map_or(&[0u8; 32], |p| p));
+        h.update(network_id.as_bytes());
+        let key = h.finalize();
+        let mut keyed = blake2::Blake2s256::new();
+        keyed.update(key);
+        Cloak(keyed)
+    }
+
+    pub fn apply(&self, pkt: &mut [u8]) {
+        if pkt.len() < 32 {
+            return;
+        }
+        let mut h = self.0.clone();
+        h.update(&pkt[pkt.len() - 16..]);
+        for (byte, m) in pkt[..16].iter_mut().zip(h.finalize()) {
+            *byte ^= m;
+        }
+    }
+}
+
 pub fn put_type(out: &mut [u8], kind: u32, mask: [u8; TYPE_LEN]) {
     debug_assert!(out.len() >= TYPE_LEN);
     let raw = kind.to_le_bytes();

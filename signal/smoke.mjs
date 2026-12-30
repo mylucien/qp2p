@@ -8,7 +8,7 @@
  * 与服务端 worker.js 的 canonicalJson 逐字节一致。
  */
 
-import { createHmac } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 
 import worker, { deriveVirtualIp, canonicalJson as serverCanonicalJson } from "./worker.js";
 import { fakeD1 } from "./fake-d1.mjs";
@@ -283,8 +283,8 @@ async function runSuite(label, env, expectedStorage, clientIp, opts = {}) {
     body: { name: "rotate-test", join_key: "rotate-preset-key-0001" },
   });
   const rotOld = rotNet.body.token;
-  const probe = (tk) =>
-    call("GET", "/v1/events", { token: tk, query: { node_id: "0".repeat(32), since: 0 } });
+  const probeBody = () => ({ from: "0".repeat(32), target: "1".repeat(32), ts: Date.now(), nonce: randomUUID(), sig: "x" });
+  const probe = (tk, opts = {}) => call("POST", "/v1/connect", { token: tk, body: probeBody(), ...opts });
   const before = await probe(rotOld);
   check("轮换前令牌可用", before.body.error === "unknown_node", before.body);
 
@@ -304,11 +304,7 @@ async function runSuite(label, env, expectedStorage, clientIp, opts = {}) {
    */
   const workerB = remote ? null : (await import("./worker.js?isolate=stale")).default;
   if (workerB) {
-    const warm = await call("GET", "/v1/events", {
-      token: rotOld,
-      query: { node_id: "0".repeat(32), since: 0 },
-      impl: workerB,
-    });
+    const warm = await probe(rotOld, { impl: workerB, });
     check("另一个 isolate 先缓存了旧网络行", warm.body.error === "unknown_node", warm.body);
   }
 
@@ -330,11 +326,7 @@ async function runSuite(label, env, expectedStorage, clientIp, opts = {}) {
   if (workerB) {
     // 要点：这个 isolate 的缓存里还是旧 join_hash，它自己"验得过"旧令牌。
     // 拦住它的是 DO 手里的 rev（换密钥时前进），不是缓存新鲜度。
-    const staleEvents = await call("GET", "/v1/events", {
-      token: rotOld,
-      query: { node_id: "0".repeat(32), since: 0 },
-      impl: workerB,
-    });
+    const staleEvents = await probe(rotOld, { impl: workerB, });
     check(
       "换密钥后旧缓存 isolate 的请求被拒",
       staleEvents.status === 403 && staleEvents.body.error === "stale_net_rev",
@@ -355,12 +347,8 @@ async function runSuite(label, env, expectedStorage, clientIp, opts = {}) {
 
     // 反方向：这个 isolate 缓存里还是旧 join_hash，拿**新**令牌来反而"对不上"。
     // 鉴权失败时读一次主库即可消掉这 15 秒窗口；否则客户端会因为 403 直接停止。
-    const newOnStale = await call("GET", "/v1/events", {
-      token: rotated.body.token,
-      query: { node_id: "0".repeat(32), since: 0 },
-      impl: workerB,
-      clientIp: "198.18.0.5",
-    });
+    const newOnStale = await probe(rotated.body.token, { impl: workerB,
+      clientIp: "198.18.0.5" });
     check(
       "换密钥后新令牌在旧缓存 isolate 里也能用（不是 403 wrong_secret）",
       newOnStale.status === 404 && newOnStale.body.error === "unknown_node",
@@ -375,22 +363,14 @@ async function runSuite(label, env, expectedStorage, clientIp, opts = {}) {
       admin: secret,
       body: { name: "rename-test", join_key: "rename-preset-key-0001" },
     });
-    const renWarm = await call("GET", "/v1/events", {
-      token: renNet.body.token,
-      query: { node_id: "0".repeat(32), since: 0 },
-      impl: workerB,
-    });
+    const renWarm = await probe(renNet.body.token, { impl: workerB, });
     check("改名测试：旧 isolate 已缓存", renWarm.body.error === "unknown_node", renWarm.body);
     const renamed = await call("PATCH", "/v1/admin/networks/rename-test", {
       admin: secret,
       body: { name: "rename-test-2" },
     });
     check("改名成功", renamed.status === 200 && renamed.body.changed === true, renamed.body);
-    const renAfter = await call("GET", "/v1/events", {
-      token: renNet.body.token,
-      query: { node_id: "0".repeat(32), since: 0 },
-      impl: workerB,
-    });
+    const renAfter = await probe(renNet.body.token, { impl: workerB, });
     check("改名后旧缓存 isolate 不被误判为过期", renAfter.body.error === "unknown_node", renAfter.body);
   }
 
@@ -402,11 +382,7 @@ async function runSuite(label, env, expectedStorage, clientIp, opts = {}) {
       body: { name: orphanId, join_key: "orphan-preset-key-0001" },
     });
     const orphanToken = orphan.body.token;
-    const orphanWarm = await call("GET", "/v1/events", {
-      token: orphanToken,
-      query: { node_id: "0".repeat(32), since: 0 },
-      impl: workerB,
-    });
+    const orphanWarm = await probe(orphanToken, { impl: workerB, });
     check("删网前旧 isolate 已缓存网络行", orphanWarm.body.error === "unknown_node", orphanWarm.body);
 
     const orphanDel = await call("DELETE", `/v1/admin/networks/${orphanId}`, {
@@ -1123,9 +1099,13 @@ async function runSuite(label, env, expectedStorage, clientIp, opts = {}) {
   );
 
   console.log("\n5. 事件");
-  const evBody = await signed(bob, "events", net, { node_id: bob.nodeId, since: 0 });
-  const { sig: evSig, ...evQuery } = evBody;
-  const firstPull = await call("GET", "/v1/events", { token, query: { ...evQuery, sig: evSig } });
+  // 事件只走 WebSocket 推送；这里直接看 DO 里落下了什么（远端模式看不到）
+  const roomOf = () => env.ROOM.roomOf(net);
+  const eventsOf = (node) =>
+    roomOf()
+      .pullEvents(node.nodeId, 0, 500, 0)
+      .map((r) => ({ type: r.type, ...JSON.parse(r.payload) }));
+  const firstPull = { body: { events: eventsOf(bob) } };
   // 事件流里除了发给 bob 的 punch_request，还有全网广播的 peer_online：按类型分开断言
   const punches = (firstPull.body.events ?? []).filter((e) => e.type === "punch_request");
   const presence = (firstPull.body.events ?? []).filter((e) => e.type === "peer_online");
@@ -1141,25 +1121,10 @@ async function runSuite(label, env, expectedStorage, clientIp, opts = {}) {
     presence.filter((e) => e.node_id === bob.nodeId).length >= 2,
     presence,
   );
-  check("返回游标", typeof firstPull.body.cursor === "number" && firstPull.body.cursor > 0, firstPull.body.cursor);
+  const gone = await call("GET", "/v1/events", { token, query: { node_id: bob.nodeId, since: 0 } });
+  check("轮询接口已删除", gone.status === 404 && gone.body.error === "not_found", gone.body);
 
-  const pull2 = await signed(bob, "events", net, { node_id: bob.nodeId, since: firstPull.body.cursor });
-  const { sig: p2Sig, ...p2Query } = pull2;
-  const secondPull = await call("GET", "/v1/events", { token, query: { ...p2Query, sig: p2Sig } });
-  check("游标之后没有重复事件", secondPull.body.events?.length === 0, secondPull.body);
-  check("游标不回退", secondPull.body.cursor === firstPull.body.cursor, secondPull.body.cursor);
-
-  const noSigPull = await call("GET", "/v1/events", { token, query: { node_id: bob.nodeId, since: 0 } });
-  check("无签名拉事件被拒", noSigPull.status === 403 && noSigPull.body.error === "bad_signature", noSigPull.body);
-
-  const malloryEv = await signed(mallory, "events", net, { node_id: bob.nodeId, since: 0 });
-  const { sig: mSig, ...mQuery } = malloryEv;
-  const steal = await call("GET", "/v1/events", { token, query: { ...mQuery, sig: mSig } });
-  check("读取他人事件被拒", steal.status === 403 && steal.body.error === "bad_signature", steal.body);
-
-  const aliceEv = await signed(alice, "events", net, { node_id: alice.nodeId, since: 0 });
-  const { sig: aSig, ...aQuery } = aliceEv;
-  const alicePull = await call("GET", "/v1/events", { token, query: { ...aQuery, sig: aSig } });
+  const alicePull = { body: { events: eventsOf(alice) } };
   const alicePunches = (alicePull.body.events ?? []).filter((e) => e.type === "punch_request");
   check("alice 没有收到撮合请求", alicePunches.length === 0, alicePull.body);
   check(

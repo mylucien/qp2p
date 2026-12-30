@@ -17,6 +17,7 @@ pub mod link;
 pub mod path;
 pub mod peer;
 pub mod route;
+pub mod netwatch;
 pub mod runner;
 pub mod secret_file;
 pub mod session;

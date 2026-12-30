@@ -730,7 +730,9 @@ fn cmd_config(args: &[String]) -> Result<()> {
                 .context("缺少值：qp2p config set mtu 1280")?;
             set_config(&mut config, key, value)?;
             save_config(&config, &path)?;
-            println!("✓ 已保存 {key} = {value}");
+            // 口令不回显
+            let shown = if key == "psk" { "（已隐藏）" } else { value };
+            println!("✓ 已保存 {key} = {shown}");
             println!("  写到 {}", path.display());
             Ok(())
         }
@@ -870,15 +872,10 @@ fn set_config(config: &mut Config, key: &str, value: &str) -> Result<()> {
             }
             config.stun = list;
         }
-        "transport" | "signal_transport" => {
-            let choice = value.trim().to_lowercase();
-            if !matches!(
-                choice.as_str(),
-                "ws" | "websocket" | "poll" | "http" | "auto"
-            ) {
-                bail!("传输方式只能是 ws / poll / auto，你给的是 {value:?}");
-            }
-            config.signal_transport = Some(choice);
+        "psk" => {
+            let network = config.network.as_ref().context("先加入网络再设置口令")?;
+            let key = qp2p_core::wire::keys::psk_from_passphrase(value, &network.id)?;
+            config.psk_key = Some(key.iter().map(|b| format!("{b:02x}")).collect());
         }
         "congestion" | "cc" => bail!(
             "拥塞控制固定用 Cubic，不再提供选项\n\
@@ -962,7 +959,9 @@ fn unset_config(config: &mut Config, key: &str) -> Result<()> {
         "idle" => config.idle = None,
         "dev" => config.dev = None,
         "stun" => config.stun = Config::default().stun,
-        "transport" | "signal_transport" => config.signal_transport = None,
+        "psk" => config.psk_key = None,
+        // 轮询已删除：清掉旧配置残留即可
+        "transport" | "signal_transport" => {}
         // 已移除的选项：清一下旧配置里的残留键，不报错也不算失败
         "congestion" | "cc" => {}
         "busy_poll" | "busy-poll" => config.busy_poll = None,
@@ -1127,6 +1126,32 @@ async fn cmd_up(args: &[String]) -> Result<()> {
 }
 
 /// 数据面 v2：UDP + Noise，懒打洞（来包才建连），信令只管登记与目录。
+/// 环境变量 `QP2P_PSK`（口令）优先于配置里派生好的密钥。
+fn configured_psk(config: &Config, network_id: &str) -> Result<Option<[u8; 32]>> {
+    if let Ok(pass) = std::env::var("QP2P_PSK") {
+        return qp2p_core::wire::keys::psk_from_passphrase(&pass, network_id).map(Some);
+    }
+    let Some(hex) = config.psk_key.as_deref() else {
+        return Ok(None);
+    };
+    let mut key = [0u8; 32];
+    if hex.len() != 64 || !hex.is_ascii() {
+        bail!("配置里的 psk_key 损坏，重新执行 qp2p config set psk <口令>");
+    }
+    for (i, byte) in key.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).context("psk_key 不是 hex")?;
+    }
+    Ok(Some(key))
+}
+
+/// 20000..60000 里按身份固定取一个：重启不变（路由器规则可以照配），各节点不同。
+fn stable_port(node_id: &str) -> u16 {
+    let h = node_id
+        .bytes()
+        .fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3));
+    20000 + (h % 40000) as u16
+}
+
 async fn cmd_up_v2(args: &[String]) -> Result<()> {
     use qp2p_core::runner::{Runner, RunnerConfig};
     use qp2p_core::wire::dir::{Directory, SharedDirectory};
@@ -1145,7 +1170,9 @@ async fn cmd_up_v2(args: &[String]) -> Result<()> {
     let worker = worker_of(&config, &flags)?;
     let client = SignalClient::new(&worker, &network.token)?;
     let name = node_name(&config, &flags);
-    let bind = flags.addr("bind", Some(&config.listen))?;
+    let mut bind = flags.addr("bind", Some(&config.listen))?;
+    // 没指定端口时不用固定的 51820
+    let auto_port = flags.get("bind").is_none() && bind.port() == qp2p_core::DEFAULT_PORT;
     let stun = if flags.many("stun").is_empty() {
         config.stun.clone()
     } else {
@@ -1176,11 +1203,20 @@ async fn cmd_up_v2(args: &[String]) -> Result<()> {
     let keys = StaticKeys::load_or_create(data_dir.as_deref()).context("读取 X25519 密钥失败")?;
     let node_id = identity.node_id();
 
+    if auto_port {
+        let preferred = SocketAddr::new(bind.ip(), stable_port(&node_id.to_string()));
+        // 恰好被占用就交给系统分配
+        bind.set_port(match std::net::UdpSocket::bind(preferred) {
+            Ok(_) => preferred.port(),
+            Err(_) => 0,
+        });
+    }
+
     let wire = WirePeer::bind(
         WireConfig {
             keys: keys.clone(),
             network_id: network.id.clone(),
-            psk: None,
+            psk: configured_psk(&config, &network.id)?,
         },
         bind,
     )
@@ -1381,20 +1417,6 @@ async fn cmd_up_v2(args: &[String]) -> Result<()> {
         }))
     };
 
-    let ws_mode = {
-        let choice = flags
-            .get("transport")
-            .or(config.signal_transport.as_deref())
-            .unwrap_or("auto")
-            .trim()
-            .to_lowercase();
-        match choice.as_str() {
-            "ws" | "websocket" => qp2p_core::session::WsMode::Always,
-            "poll" | "http" => qp2p_core::session::WsMode::Never,
-            _ => qp2p_core::session::WsMode::Auto,
-        }
-    };
-
     let runner = Runner::new(
         RunnerConfig {
             client,
@@ -1403,7 +1425,6 @@ async fn cmd_up_v2(args: &[String]) -> Result<()> {
             net: net_cidr,
             wanted_ip,
             peers: reply.peers.clone(),
-            ws_mode,
             wire,
             routes: shared_routes,
             dir,
@@ -1440,7 +1461,6 @@ async fn cmd_up_quic(args: &[String]) -> Result<()> {
              --dev <名字>      虚拟网卡名，默认 qp2p0\n  \
              --mtu <n>         虚拟网卡 MTU，默认 1400\n  \
              --route <网段>    额外让某个网段走隧道，可重复\n  \
-             --transport <方式> ws（事件由服务端推送，唯一方式）/ auto（默认，等同 ws）\n  \
              --dataplane <版本> v2（默认，UDP+Noise，来包才建连）/ v1（旧 QUIC，对比测试用）\n  \
              --save            把这次给的 --name/--mtu/--dev/--route/--bind/--stun 存进配置\n  \
              --data-dir <dir>  身份目录，默认 ~/.qp2p\n\n             没给的选项会沿用 qp2p config 里保存的值。\n"
@@ -1618,27 +1638,6 @@ async fn cmd_up_quic(args: &[String]) -> Result<()> {
                 .filter(|secs| *secs > 0)
                 .map(Duration::from_secs),
             peers: reply.peers.clone(),
-            // v2 起事件只有长连接一种来源。auto 与 ws 等价；
-            // poll 是旧配置的写法，会被当成 ws 并打一条提示（在会话启动时）。
-            ws_mode: {
-                let choice = flags
-                    .get("transport")
-                    .or(config.signal_transport.as_deref())
-                    .unwrap_or("auto")
-                    .trim()
-                    .to_lowercase();
-                match choice.as_str() {
-                    "ws" | "websocket" => qp2p_core::session::WsMode::Always,
-                    "poll" | "http" => qp2p_core::session::WsMode::Never,
-                    "auto" | "" => qp2p_core::session::WsMode::Auto,
-                    other => {
-                        println!(
-                            "⚠ 不认识的传输方式 {other:?}，按自动处理（可选 ws / poll / auto）"
-                        );
-                        qp2p_core::session::WsMode::Auto
-                    }
-                }
-            },
         },
         engine.clone(),
         mesh.clone(),

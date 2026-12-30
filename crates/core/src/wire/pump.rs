@@ -16,7 +16,8 @@ use super::peer::{Incoming, WirePeer};
 use super::MAX_PACKET;
 
 /// 同一个对端的两次握手尝试之间至少隔这么久，避免每个包都发一轮 init。
-const CONNECT_GAP: Duration = Duration::from_secs(1);
+/// 重发由 WirePeer 负责（约 2.5 秒一轮），这里只管开新一轮
+const CONNECT_GAP: Duration = Duration::from_secs(3);
 /// 发起握手后等这么久还没有会话，就给触发它的那个包回 ICMP 不可达。
 ///
 /// 设计稿 §3.4 的「握手预算」：应用不该为了一个连不上的对端干等 TCP 重传。
@@ -162,8 +163,9 @@ pub async fn run(
                     tracing::trace!("[wire] 丢弃：{reason}");
                 }
                 Err(e) => {
+                    // 换网、ICMP 错误等都是暂时的，退出就永久失聪了
                     tracing::warn!("[wire] 收包失败：{e:#}");
-                    break;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             }
         }
@@ -179,7 +181,14 @@ pub async fn run(
                 tokio::select! {
                     packet = from_tun.recv() => {
                         let Some(packet) = packet else { break };
-                        await_step(&peer, &routes, &packet, &mut waiting).await
+                        let mut batch = vec![packet];
+                        while batch.len() < 128 {
+                            match from_tun.try_recv() {
+                                Ok(p) => batch.push(p),
+                                Err(_) => break,
+                            }
+                        }
+                        send_batched(&peer, &routes, batch, &mut waiting, &to_tun).await
                     }
                     _ = ticker.tick() => {
                         if let Err(e) = peer.tick(idle).await {
@@ -241,6 +250,51 @@ enum Step {
 }
 
 /// 处理一个内层包，返回接下来要做的动作。
+/// 把同一目的地的连续包合成一批发；发不出去的走逐包的握手/持有路径。
+async fn send_batched(
+    peer: &Arc<WirePeer>,
+    routes: &SharedRoutes,
+    batch: Vec<Bytes>,
+    waiting: &mut FxHashMap<Ipv4Addr, (Vec<u8>, [u8; 32], Instant)>,
+    to_tun: &Option<tokio::sync::mpsc::Sender<Bytes>>,
+) -> Step {
+    let mut i = 0;
+    while i < batch.len() {
+        let dst = ipv4_dst(&batch[i]);
+        let mut j = i + 1;
+        while j < batch.len() && ipv4_dst(&batch[j]) == dst {
+            j += 1;
+        }
+        let remote = dst.and_then(|d| routes.read().unwrap_or_else(|e| e.into_inner()).remote_for(d));
+        let sent = match remote {
+            Some(r) => peer.send_batch(&r, &batch[i..j]).await.unwrap_or_else(|e| {
+                tracing::debug!("[wire] 发送失败：{e:#}");
+                true
+            }),
+            None => false,
+        };
+        if !sent {
+            for packet in &batch[i..j] {
+                match await_step(peer, routes, packet, waiting).await {
+                    Step::Idle => {}
+                    Step::Unreachable(reply) => {
+                        if let Some(tx) = to_tun {
+                            let _ = tx.send(reply).await;
+                        }
+                    }
+                    Step::Handshake(remote, endpoints) => {
+                        if let Err(e) = peer.ensure_connected(remote, &endpoints, CONNECT_GAP).await {
+                            tracing::debug!("[wire] 发起握手失败：{e:#}");
+                        }
+                    }
+                }
+            }
+        }
+        i = j;
+    }
+    Step::Idle
+}
+
 async fn await_step(
     peer: &Arc<WirePeer>,
     routes: &SharedRoutes,

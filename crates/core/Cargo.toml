@@ -27,6 +27,7 @@ tokio-tungstenite.workspace = true
 tokio-rustls.workspace = true
 webpki-roots.workspace = true
 futures-util.workspace = true
+argon2.workspace = true
 bytes.workspace = true
 rustc-hash.workspace = true
 snow.workspace = true

@@ -45,11 +45,16 @@ async fn handshake_then_exchange() {
     let mut pkt = [0u8; 1600];
     let mut out = [0u8; 1600];
 
-    // B 收到 init，回 resp
-    let r = timeout(Duration::from_secs(5), b.recv(&mut pkt, &mut out))
-        .await
-        .expect("b 等 init 超时")
-        .expect("b recv");
+    // B 收到 init，回 resp。init 前面有几个随机垃圾包，跳过
+    let r = loop {
+        let r = timeout(Duration::from_secs(5), b.recv(&mut pkt, &mut out))
+            .await
+            .expect("b 等 init 超时")
+            .expect("b recv");
+        if !matches!(r, Incoming::Ignored(_)) {
+            break r;
+        }
+    };
     match r {
         Incoming::Handshake { remote, .. } => assert_eq!(remote, a_pub, "B 应认出 A 的公钥"),
         _ => panic!("B 期待握手，收到别的"),
@@ -282,7 +287,12 @@ async fn silent_peer_is_dropped_then_rehandshakes() {
 
     // A 发数据，B 收下但**不回**（模拟黑洞的接收侧没了）
     assert!(a.send(&b_pub, b"hello").await.unwrap());
-    match b.recv(&mut pkt_b, &mut out_b).await {
+    // 握手后 A 会先发一个空的确认包，跳过它
+    let mut got = b.recv(&mut pkt_b, &mut out_b).await;
+    if matches!(got, Ok(Incoming::Data { len: 0, .. })) {
+        got = b.recv(&mut pkt_b, &mut out_b).await;
+    }
+    match got {
         Ok(Incoming::Data { len, .. }) => assert_eq!(&out_b[..len], b"hello"),
         Ok(other) => panic!("B 收到的是 {}，不是数据", describe(&other)),
         Err(e) => panic!("B 收包失败：{e:#}"),
