@@ -569,6 +569,37 @@ impl WirePeer {
         let _ = self.waker.set(waker);
     }
 
+    /// 配置里的 STUN 条目几乎都是 `host:port`（默认三个全是域名），
+    /// 必须先解析成地址；解析失败/超时的那条直接跳过。
+    async fn resolve_servers(servers: &[String]) -> Vec<SocketAddr> {
+        let mut out = Vec::new();
+        for raw in servers.iter().take(4) {
+            if let Ok(addr) = raw.parse::<SocketAddr>() {
+                out.push(addr);
+                continue;
+            }
+            let Ok(Ok(addrs)) =
+                tokio::time::timeout(Duration::from_secs(3), tokio::net::lookup_host(raw)).await
+            else {
+                continue;
+            };
+            // 优先 IPv4：v4 单栈机器和启动阶段只用 v4 socket 的场景都靠它
+            let mut v6 = None;
+            let mut picked = None;
+            for a in addrs {
+                if a.is_ipv4() {
+                    picked = Some(a);
+                    break;
+                }
+                v6.get_or_insert(a);
+            }
+            if let Some(a) = picked.or(v6) {
+                out.push(a);
+            }
+        }
+        out
+    }
+
     pub async fn stun_probe(
         &self,
         servers: &[String],
@@ -578,10 +609,7 @@ impl WirePeer {
         // 同时问所有服务器：一个不通的不该拖慢其它几个
         let mut waiting = FuturesUnordered::new();
         let mut sent = Vec::new();
-        for raw in servers.iter().take(4) {
-            let Ok(server) = raw.parse::<SocketAddr>() else {
-                continue;
-            };
+        for server in Self::resolve_servers(servers).await {
             let txid: [u8; 12] = {
                 use rand::RngCore;
                 let mut t = [0u8; 12];
@@ -625,10 +653,7 @@ impl WirePeer {
     ) -> Vec<(IpAddr, SocketAddr)> {
         let mut out = Vec::new();
         let mut buf = vec![0u8; 1500];
-        for raw in servers.iter().take(4) {
-            let Ok(server) = raw.parse::<SocketAddr>() else {
-                continue;
-            };
+        for server in Self::resolve_servers(servers).await {
             let txid: [u8; 12] = {
                 use rand::RngCore;
                 let mut t = [0u8; 12];
