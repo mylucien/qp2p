@@ -27,8 +27,8 @@ android {
         // 电视盒子大量停在 6.0，所以水位跟着盒子走，不跟着手机走。
         minSdk = 23
         targetSdk = 34
-        versionCode = 23
-        versionName = "0.2.1"
+        versionCode = 24
+        versionName = "0.2.2"
     }
 
     signingConfigs {
