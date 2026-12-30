@@ -150,7 +150,8 @@ struct RecentResp {
     at: Instant,
 }
 
-/// 一次 GRO 收到的一串数据报，逐个交给上层。
+/// 一次 GRO 收到的一串数据报，逐个交给上层（只有 Linux 的 GRO 读路径用）。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct RxBatch {
     buf: Vec<u8>,
     len: usize,
@@ -223,6 +224,7 @@ pub struct WirePeer {
     /// 拿去注册等于报错候选。所以收包循环要认出 STUN 响应并回填到这里。
     stun_waiters: Mutex<HashMap<[u8; 12], tokio::sync::oneshot::Sender<SocketAddr>>>,
     sent_packets: AtomicU64,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     rx: Mutex<RxBatch>,
     cloak: header::Cloak,
     /// 虚拟网段。发往这里的握手会套进隧道自己，一律不用

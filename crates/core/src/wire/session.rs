@@ -574,7 +574,7 @@ mod tests {
     }
 
     #[test]
-    fn idle_sessions_are_dropped() {
+    fn zero_idle_means_keep_online() {
         let a = StaticKeys::generate();
         let b = StaticKeys::generate();
         let pro = prologue("home");
@@ -596,8 +596,8 @@ mod tests {
             endpoint(),
             init.into_transport().unwrap(),
         ));
-        // 空闲窗口设成 0：刚建好也会被当成空闲
-        assert_eq!(table.drop_idle(Duration::ZERO), 1);
-        assert!(table.is_empty());
+        // 0 = 保持在线（GUI「空闲断开 0」与 `--idle 0` 的语义）：刚建好也不会被摘
+        assert_eq!(table.drop_idle(Duration::ZERO), 0);
+        assert!(!table.is_empty());
     }
 }
