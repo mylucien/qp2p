@@ -227,6 +227,11 @@ impl Session {
     pub fn age(&self) -> Duration {
         self.established.elapsed()
     }
+
+    /// 会话建立的时刻：收到数据时用来判断哪一轮并行握手已经多余。
+    pub fn established_at(&self) -> Instant {
+        self.established
+    }
 }
 
 /// 这么久没收到对端任何包，就不再相信 NAT 映射还在（常见回收时间 30 秒起）。

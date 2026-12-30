@@ -177,6 +177,19 @@ impl Runner {
                         if event.seq > cursor {
                             cursor = event.seq;
                         }
+                        // 目录里还没有的节点要连进来（刚加入、广播没收到）：立刻刷新目录，
+                        // 否则它的 init 会按非成员丢掉
+                        if event.kind == "punch_request" {
+                            let from = event.str("from").unwrap_or_default();
+                            let known = dir
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .iter()
+                                .any(|(_, e)| e.node_id == from);
+                            if !known {
+                                force_register = true;
+                            }
+                        }
                         // 对端要打洞：我方映射可能早过期了，顺手刷新
                         if on_event(&event, net, &dir, &routes, &wire)
                             && last_stun.elapsed() >= STUN_FRESH
@@ -617,6 +630,20 @@ fn on_event(
     wire: &Arc<WirePeer>,
 ) -> bool {
     match event.kind.as_str() {
+        "peer_removed" => {
+            let Some(node_id) = event.str("node_id") else {
+                return false;
+            };
+            let mut guard = dir.write().unwrap_or_else(|e| e.into_inner());
+            let gone = guard
+                .iter()
+                .find(|(_, e)| e.node_id == node_id)
+                .map(|(ip, _)| *ip);
+            if let Some(ip) = gone {
+                guard.remove(&ip);
+                sync_routes(&guard, routes);
+            }
+        }
         // 对端上线 / 换地址：更新目录。建连不靠这个——来包时 pump 按目录直接握手。
         "peer_online" | "punch_info" => {
             let Some(rec) = record_from_event(event, net) else {

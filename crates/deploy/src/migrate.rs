@@ -81,6 +81,11 @@ pub const CHAIN: &[Step] = &[
         tag: "v11",
         new_sqlite_classes: &[],
     },
+    // v12：管理员踢人时广播 peer_removed，让在线对端立刻清目录并拆会话。
+    Step {
+        tag: "v12",
+        new_sqlite_classes: &[],
+    },
 ];
 
 /// 链条上最新的标签。

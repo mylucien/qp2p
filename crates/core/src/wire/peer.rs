@@ -565,10 +565,12 @@ impl WirePeer {
     /// 都在路上，若收到对方 init 就把自己的 pending 丢掉，对方回过来的 resp
     /// 会被丢，两边各只剩一把应答会话、互相发对方没有的接收索引（回归测试
     /// `simultaneous_handshake_must_converge` 踩过）。
-    async fn cancel_pending(&self, remote: &[u8; 32]) {
+    /// 只作废比这条会话更早发起的握手：对端在新会话上说话了，那一轮就多余了。
+    /// 旧会话上的数据不能取消正在进行的重协商，否则忙链路永远换不了密钥。
+    async fn cancel_pending(&self, remote: &[u8; 32], established: Instant) {
         let mut pending = self.pending.lock().await;
         let before = pending.len();
-        pending.retain(|_, p| &p.remote != remote);
+        pending.retain(|_, p| &p.remote != remote || p.started > established);
         let removed = before - pending.len();
         if removed > 0 {
             self.pending_len.fetch_sub(removed, Ordering::Relaxed);
@@ -577,6 +579,11 @@ impl WirePeer {
                 hex::encode(&remote[..4])
             );
         }
+    }
+
+    /// 这把公钥是不是当前的网络成员。没装解析器（静态对端、测试）时不限制。
+    fn is_member(&self, remote: &[u8; 32]) -> bool {
+        self.ip_resolver.get().is_none_or(|f| f(*remote).is_some())
     }
 
     /// 对这个对端现在有没有还能发包的会话。
@@ -1020,6 +1027,11 @@ impl WirePeer {
             }
         };
         let remote = session.remote_public;
+        // 会话建立之后被移出网络的成员：丢包并拆掉会话
+        if !self.is_member(&remote) {
+            table.remove_remote(&remote);
+            return Ok(Incoming::Ignored("对端已不是成员"));
+        }
         // 保活包（首字节版本号 0 的随机填充）不是 IP 包：不能拉去解析内层源地址，
         // 也不能提前 return —— 否则它不会被记成「收到包」，单向流量的会话会被误判黑洞。
         let data = super::session::is_data(&out[..len]);
@@ -1041,6 +1053,7 @@ impl WirePeer {
             }
         }
         let index = h.receiver;
+        let established = session.established_at();
         // 成功解密 = 身份已被 AEAD 确认，源地址变了就是漫游
         if session.roam_to(src) {
             tracing::info!("[wire] 对端漫游 → {src}");
@@ -1051,7 +1064,7 @@ impl WirePeer {
             h.counter,
         );
         if self.pending_len.load(Ordering::Relaxed) > 0 {
-            self.cancel_pending(&remote).await;
+            self.cancel_pending(&remote, established).await;
         }
         table.heard(&remote, index, data);
         let len = if data { len } else { 0 };
@@ -1095,6 +1108,14 @@ impl WirePeer {
         let Some(remote) = hs.remote_static() else {
             return Ok(Incoming::Ignored("init 没有带静态公钥"));
         };
+        // 知道我方公钥不等于有权连进来（比如已被移出网络的成员）
+        if !self.is_member(&remote) {
+            tracing::debug!(
+                "[wire] 拒绝非成员的 init remote={}",
+                hex::encode(&remote[..4])
+            );
+            return Ok(Incoming::Ignored("init 来自非成员"));
+        }
 
         // 重传的 init：把上次那条 resp 原样重发，而不是「有会话就装死」。
         //
