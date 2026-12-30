@@ -186,11 +186,19 @@ impl Runner {
                     }
                     WsFeed::ConnectOk(value) => {
                         let ask = value["req"].as_i64().and_then(|req| asked.remove(&req));
+                        if ask.is_none() {
+                            tracing::debug!("[runner] connect_ok 没有对应 req：{value}");
+                        }
                         if let (Some(ask), Ok(reply)) = (
                             ask,
                             serde_json::from_value::<crate::signal::client::ConnectReply>(value),
                         ) {
-                            apply_reply(&ask, reply.socket_addrs(), &dir, &routes, &wire);
+                            let addrs = reply.socket_addrs();
+                            tracing::debug!(
+                                "[runner] 撮合应答 key={} 候选={addrs:?}",
+                                hex::encode(&ask.key[..4])
+                            );
+                            apply_reply(&ask, addrs, &dir, &routes, &wire);
                         }
                     }
                     WsFeed::ConnectError { req, error } => {
@@ -432,6 +440,7 @@ impl Runner {
             // 撮合放在 STUN 和登记之后：对端拿到的是我方最新地址
             for key in woken.drain(..) {
                 if last_wake.get(&key).is_some_and(|t| t.elapsed() < WAKE_GAP) {
+                    tracing::debug!("[runner] 唤醒撮合被节流 remote={}", hex::encode(&key[..4]));
                     continue;
                 }
                 let target = {
@@ -441,7 +450,13 @@ impl Runner {
                         Some((ip, id))
                     })
                 };
-                let Some((ip, target)) = target else { continue };
+                let Some((ip, target)) = target else {
+                    tracing::debug!(
+                        "[runner] 唤醒撮合找不到目标 remote={}",
+                        hex::encode(&key[..4])
+                    );
+                    continue;
+                };
                 last_wake.insert(key, Instant::now());
                 next_req += 1;
                 let ask = Asked {
@@ -456,9 +471,15 @@ impl Runner {
                     "target": ask.target.to_string(),
                     "candidates": candidates_of(&wire, public, &local_addrs),
                 });
+                tracing::debug!(
+                    "[runner] 发起撮合 req={next_req} target={} key={}",
+                    target,
+                    hex::encode(&key[..4])
+                );
                 if ws_up && ws_run.as_ref().is_some_and(|w| w.request(request)) {
                     asked.insert(next_req, ask);
                 } else {
+                    tracing::debug!("[runner] WS 撮合发不出去，改走 HTTP");
                     connect_over_http(ask, &client, &identity, &dir, &routes, &wire);
                 }
             }
@@ -642,16 +663,19 @@ fn on_event(
                 return false;
             }
             let wire = wire.clone();
-            // 对端要求打洞：已经有可用会话就只发一个保活包开孔（不再新开握手，
-            // 否则双向同时发起会把会话槽挤乱）；没有会话才真正握手。
+            tracing::debug!(
+                "[runner] 收到 punch_request remote={} 候选={endpoints:?}",
+                hex::encode(&key[..4])
+            );
+            // 对端明确在找人打洞：哪怕我方还挂着一条“可用”会话，也重新握手。
+            //
+            // 以前“有会话就只发保活开孔”的优化有致命盲区：那条会话可能是
+            // 跨运营商 v6 的黑洞路径或半死路径，对端正是因为收不到才发起撮合；
+            // 我方只往旧路径发空包，永远不会切回可用的 v4（实测 ping 通几秒
+            // 后失联、每 10 秒重连一次）。新握手走 v4 优先；同时发起的两把
+            // 会话由 `SessionTable::heard` 的跟随提升和 `cancel_pending` 收敛。
             // 这里不能再反过来触发撮合。
             tokio::spawn(async move {
-                if wire.has_usable_session(&key).await {
-                    if let Err(e) = wire.poke(&key).await {
-                        tracing::debug!("[runner] 开孔保活失败：{e:#}");
-                    }
-                    return;
-                }
                 if let Err(e) = wire.connect(key, &endpoints).await {
                     tracing::debug!("[runner] 应答撮合失败：{e:#}");
                 }

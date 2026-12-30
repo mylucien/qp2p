@@ -223,8 +223,12 @@ struct Pending {
 }
 
 /// IPv6 候选延后多久才补发。给 IPv4 直连和信令撮合（punch_request 引发的
-/// 对端主动握手，实测约 300ms）留够时间；IPv4 真不通时再靠 IPv6 兜底。
-const V6_DEFER: Duration = Duration::from_millis(600);
+/// 对端主动握手，实测约 300ms~1s）留够时间；IPv4 真不通时再靠 IPv6 兜底。
+///
+/// 典型事故：我方 v4 探针打不进对端（对端防火墙/NAT），对端收到撮合后
+/// 主动从 v4 打回来；如果 v6 补发抢在这条 v4 握手之前到，对端会应答 v6，
+/// 选中一条跨运营商 v6 黑洞路径，用几秒就失联，然后反复重连。
+const V6_DEFER: Duration = Duration::from_millis(1000);
 
 /// 正在握手时缓存的内层包。
 struct Hold {
