@@ -47,6 +47,10 @@ const TICK_ACTIVE: Duration = Duration::from_secs(5);
 const TICK_IDLE: Duration = Duration::from_secs(30);
 /// 服务端没有 Durable Object 时，隔多久再探一次。
 const WS_RETRY: Duration = Duration::from_secs(300);
+/// 信令长连接断开多久还没连回来才提示：边缘节点重置空闲长连接很常见，
+/// 通常 1 秒内就自动重连，这种瞬时断开不该每次都写进系统日志。
+/// 超过这个时长还没恢复，才是真的断了（对端确实无法唤醒本节点）。
+const WS_DOWN_NOTIFY: Duration = Duration::from_secs(30);
 
 /// 一次性传入的运行参数。
 pub struct RunnerConfig {
@@ -128,6 +132,10 @@ impl Runner {
         let mut ws_retry_at: Option<Instant> = None;
         let mut ws_retry_delay = WS_RETRY;
         let mut ws_unsupported_notified = false;
+        // 长连接断开后的提示状态：宽限期过了还没连回来才 notify 一次
+        let mut ws_down_since: Option<Instant> = None;
+        let mut ws_down_notified = false;
+        let mut ws_down_reason = String::new();
 
         // 启动就注册一次：得先拿到自己的虚拟地址和成员列表
         let mut last_register = Instant::now() - REGISTER_EVERY;
@@ -162,6 +170,18 @@ impl Runner {
         let mut pending: Option<WsFeed> = None;
 
         while !self.stop.load(Ordering::Relaxed) {
+            // 长连接断开超过宽限期还没连回来：这时对端确实唤醒不了本节点，提示一次
+            if !ws_up
+                && !ws_down_notified
+                && ws_down_since.is_some_and(|t| t.elapsed() >= WS_DOWN_NOTIFY)
+            {
+                ws_down_notified = true;
+                notify.say(&format!(
+                    "⚠ 信令长连接断开（{}），仍在自动重连",
+                    ws_down_reason
+                ));
+                notify.say("  断开期间本节点只能主动连出去，对端无法唤醒它。直连不受影响。");
+            }
             // 换网后长连接迟迟连不上：退回 HTTP 登记上报新地址（只试一次）
             if announce_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(10)) {
                 announce_since = None;
@@ -247,6 +267,12 @@ impl Runner {
                             ws_up = true;
                             tracing::info!("[runner] 信令长连接已建立");
                         }
+                        // 之前提示过「信令长连接断开」的话，连回来时给个收尾
+                        if std::mem::take(&mut ws_down_notified) {
+                            notify.say("· 信令长连接已恢复");
+                        }
+                        ws_down_since = None;
+                        ws_down_reason.clear();
                         ws_unsupported_notified = false;
                         ws_retry_delay = WS_RETRY;
                     }
@@ -285,10 +311,21 @@ impl Runner {
             if let Some(reason) = ws_failure {
                 if ws_up {
                     ws_up = false;
-                    notify.say(&format!("⚠ 信令长连接断开（{reason}），正在自动重连"));
-                    notify.say("  断开期间本节点只能主动连出去，对端无法唤醒它。直连不受影响。");
+                    if !unsupported {
+                        // 先记下断开时刻：宽限期内连回来就一声不吭（只留 debug 日志）
+                        ws_down_since = Some(Instant::now());
+                        ws_down_notified = false;
+                        ws_down_reason = reason.clone();
+                    }
+                    tracing::debug!("[runner] 信令长连接断开（{reason}），等待自动重连");
+                } else if ws_down_since.is_some() {
+                    // 还在断线中：更新最近一次的失败原因，到点提示时用它
+                    ws_down_reason = reason.clone();
                 }
                 if unsupported {
+                    // 这种状态由下面的专门提示说明，不再走「断开」倒计时
+                    ws_down_since = None;
+                    ws_down_notified = false;
                     // 没有 Durable Object 的服务端永远没有推送能力：只剩自己往外连。
                     // 按长退避继续探，服务端升级后能自动恢复。
                     if !ws_unsupported_notified {
@@ -570,6 +607,13 @@ impl Runner {
             if let Some(since) = announce_since {
                 let left = Duration::from_secs(10).saturating_sub(since.elapsed());
                 period = period.min(left.max(Duration::from_millis(20)));
+            }
+            // 断开宽限期到点时要准时提示，同样别被 30 秒节拍拖慢
+            if let Some(since) = ws_down_since {
+                if !ws_down_notified {
+                    let left = WS_DOWN_NOTIFY.saturating_sub(since.elapsed());
+                    period = period.min(left.max(Duration::from_millis(20)));
+                }
             }
             let closed = match ws_run.as_mut() {
                 Some(run) => tokio::select! {
