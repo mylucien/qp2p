@@ -806,6 +806,14 @@ fn print_config(config: &Config, path: &std::path::Path) {
             None => "关（默认）".to_string(),
         }
     );
+    println!(
+        "IPv6     : {}",
+        if config.ipv6 {
+            "开（上报 IPv6 候选，允许 v6 直连）"
+        } else {
+            "关（默认，只走 IPv4）"
+        }
+    );
     let stream_window = config.stream_window();
     println!(
         "流窗口   : {} 字节（{}，总 {} 字节）",
@@ -833,7 +841,7 @@ fn print_config(config: &Config, path: &std::path::Path) {
         None => println!("网络     : 未加入（qp2p create / qp2p join）"),
     }
     println!("\n改一项：qp2p config set <项> <值>   撤销：qp2p config unset <项>");
-    println!("可用项：worker / admin_secret / node_name / listen / mtu / dev / stun / routes / busy_poll / ip");
+    println!("可用项：worker / admin_secret / node_name / listen / mtu / dev / stun / routes / psk / ipv6 / busy_poll / window / ip");
 }
 
 fn set_config(config: &mut Config, key: &str, value: &str) -> Result<()> {
@@ -880,6 +888,13 @@ fn set_config(config: &mut Config, key: &str, value: &str) -> Result<()> {
             let network = config.network.as_ref().context("先加入网络再设置口令")?;
             let key = qp2p_core::wire::keys::psk_from_passphrase(value, &network.id)?;
             config.psk_key = Some(key.iter().map(|b| format!("{b:02x}")).collect());
+        }
+        "ipv6" | "v6" => {
+            config.ipv6 = match value.trim().to_ascii_lowercase().as_str() {
+                "1" | "on" | "true" | "yes" => true,
+                "0" | "off" | "false" | "no" => false,
+                _ => bail!("ipv6 只接受 on / off（或 true / false）：{value}"),
+            };
         }
         "congestion" | "cc" => bail!(
             "拥塞控制固定用 Cubic，不再提供选项\n\
@@ -947,7 +962,7 @@ fn set_config(config: &mut Config, key: &str, value: &str) -> Result<()> {
         }
         other => bail!(
             "不认识的配置项：{other}\n\
-             可用：worker / admin_secret / node_name / listen / mtu / dev / stun / routes / busy_poll / window / ip"
+             可用：worker / admin_secret / node_name / listen / mtu / dev / stun / routes / psk / ipv6 / busy_poll / window / ip"
         ),
     }
     Ok(())
@@ -964,6 +979,7 @@ fn unset_config(config: &mut Config, key: &str) -> Result<()> {
         "dev" => config.dev = None,
         "stun" => config.stun = Config::default().stun,
         "psk" => config.psk_key = None,
+        "ipv6" | "v6" => config.ipv6 = false,
         // 轮询已删除：清掉旧配置残留即可
         "transport" | "signal_transport" => {}
         // 已移除的选项：清一下旧配置里的残留键，不报错也不算失败
@@ -1221,6 +1237,7 @@ async fn cmd_up_v2(args: &[String]) -> Result<()> {
             keys: keys.clone(),
             network_id: network.id.clone(),
             psk: configured_psk(&config, &network.id)?,
+            ipv6: config.ipv6,
         },
         bind,
     )
@@ -1892,6 +1909,8 @@ async fn cmd_wire(args: &[String]) -> Result<()> {
             keys,
             network_id: net,
             psk: None,
+            // 调试命令：--peer 里显式给了 v6 地址就允许用，不受配置开关限制
+            ipv6: true,
         },
         bind,
     )

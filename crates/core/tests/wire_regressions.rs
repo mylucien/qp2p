@@ -1,5 +1,5 @@
 use qp2p_core::wire::{Incoming, StaticKeys, WireConfig, WirePeer};
-use std::{sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{net::UdpSocket, time::timeout};
 
 async fn peer() -> (Arc<WirePeer>, [u8; 32]) {
@@ -9,6 +9,7 @@ async fn peer() -> (Arc<WirePeer>, [u8; 32]) {
         keys,
         network_id: "home".into(),
         psk: None,
+        ipv6: false,
     };
     (
         WirePeer::bind(cfg, "127.0.0.1:0".parse().unwrap())
@@ -168,6 +169,7 @@ async fn passphrase_must_match() {
             keys,
             network_id: "home".into(),
             psk,
+            ipv6: false,
         };
         (
             WirePeer::bind(cfg, "127.0.0.1:0".parse().unwrap())
@@ -244,4 +246,27 @@ async fn traffic_on_old_session_must_not_cancel_rekey() {
         completed |= matches!(r, Ok(Incoming::Handshake { .. }));
     }
     assert!(completed, "重协商被旧会话上的包取消了");
+}
+
+/// 关掉 IPv6 时：不建 v6 socket，对端即使报了 v6 地址也不会去试。
+#[tokio::test]
+async fn ipv6_disabled_never_uses_v6() {
+    let keys = StaticKeys::generate();
+    let peer = WirePeer::bind(
+        WireConfig {
+            keys,
+            network_id: "home".into(),
+            psk: None,
+            ipv6: false,
+        },
+        "0.0.0.0:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(peer.local_addr6.is_none(), "关闭 IPv6 不应建 v6 socket");
+
+    let other = StaticKeys::generate();
+    let v6_only: SocketAddr = "[::1]:51820".parse().unwrap();
+    let err = peer.connect(*other.public(), &[v6_only]).await;
+    assert!(err.is_err(), "关闭 IPv6 时不应向 v6 候选发起握手");
 }

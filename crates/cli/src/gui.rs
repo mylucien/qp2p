@@ -71,6 +71,7 @@ pub(crate) struct FormValues {
     pub ip: String,
     pub mtu: u16,
     pub idle: u64,
+    pub ipv6: bool,
 }
 
 pub(crate) fn form_values(state: &State) -> FormValues {
@@ -83,6 +84,7 @@ pub(crate) fn form_values(state: &State) -> FormValues {
         ip: net.and_then(|n| n.virtual_ip.clone()).unwrap_or_default(),
         mtu: guard.config.mtu.unwrap_or(1380),
         idle: guard.config.idle.unwrap_or(0),
+        ipv6: guard.config.ipv6,
     }
 }
 
@@ -97,6 +99,7 @@ pub(crate) fn apply_form(
     mtu: u64,
     idle: u64,
     psk: &str,
+    ipv6: bool,
 ) -> Result<String> {
     let body = json!({
         "worker": worker,
@@ -106,6 +109,7 @@ pub(crate) fn apply_form(
         "mtu": mtu,
         "idle": idle,
         "psk": psk,
+        "ipv6": ipv6,
     });
     save_config(state, &body)
 }
@@ -214,6 +218,10 @@ fn save_config(state: &State, body: &Value) -> Result<String> {
 
     if let Some(idle) = body.get("idle").and_then(Value::as_u64) {
         config.idle = if idle == 0 { None } else { Some(idle) };
+    }
+
+    if let Some(ipv6) = body.get("ipv6").and_then(Value::as_bool) {
+        config.ipv6 = ipv6;
     }
 
     // 口令只在非空时更新：界面拿不到已保存的口令（只存派生后的密钥），

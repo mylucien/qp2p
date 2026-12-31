@@ -74,7 +74,7 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 ///
 /// v6 socket 显式设 `IPV6_V6ONLY`：Linux 上 `[::]` 默认双栈，不设的话 v4 的包会
 /// 从两个 socket 各来一次，同一份数据被处理两遍。
-fn bind_pair(bind: SocketAddr) -> Result<(UdpSocket, Option<UdpSocket>)> {
+fn bind_pair(bind: SocketAddr, ipv6: bool) -> Result<(UdpSocket, Option<UdpSocket>)> {
     let sock = std::net::UdpSocket::bind(bind).with_context(|| format!("绑定 UDP {bind} 失败"))?;
     // Windows 默认会在收到 ICMP 端口不可达后把下一次 recv 变成 WSAECONNRESET
     // （10054，日志里「远程主机强迫关闭了一个现有的连接」）。打洞本来就会往
@@ -85,7 +85,7 @@ fn bind_pair(bind: SocketAddr) -> Result<(UdpSocket, Option<UdpSocket>)> {
     let local = sock.local_addr().context("读取本地 UDP 地址失败")?;
     let sock = UdpSocket::from_std(sock).context("注册到 tokio 失败")?;
 
-    if !(bind.ip().is_unspecified() && bind.is_ipv4()) {
+    if !ipv6 || !(bind.ip().is_unspecified() && bind.is_ipv4()) {
         return Ok((sock, None));
     }
 
@@ -157,6 +157,9 @@ pub struct WireConfig {
     pub network_id: String,
     /// 用户口令派生出的 psk。`None` 时按对端公钥派生一个公开 psk（见 `default_psk`）。
     pub psk: Option<[u8; 32]>,
+    /// 是否启用 IPv6（建 v6 socket、接受/发起 v6 握手、上报 v6 候选）。
+    /// 关闭时只走 IPv4：不建 v6 socket，对端报来的 v6 候选也不尝试。
+    pub ipv6: bool,
 }
 
 /// 收到一个包之后给调用方的结论。
@@ -306,7 +309,7 @@ pub struct WirePeer {
 
 impl WirePeer {
     pub async fn bind(cfg: WireConfig, bind: SocketAddr) -> Result<Arc<Self>> {
-        let (sock, sock6) = bind_pair(bind)?;
+        let (sock, sock6) = bind_pair(bind, cfg.ipv6)?;
         let local_addr = sock.local_addr().context("读取本地 UDP 地址失败")?;
         let local_addr6 = match &sock6 {
             Some(s) => Some(s.local_addr().context("读取本地 IPv6 地址失败")?),
@@ -453,6 +456,13 @@ impl WirePeer {
             .collect();
         if order.is_empty() {
             anyhow::bail!("候选地址全在虚拟网段里");
+        }
+        // 没开 IPv6（或机器没建出 v6 socket）时，对端即使报了 v6 地址也不试
+        if self.sock6.is_none() {
+            order.retain(SocketAddr::is_ipv4);
+            if order.is_empty() {
+                anyhow::bail!("对端只报了 IPv6 地址，但本机未启用 IPv6");
+            }
         }
         let mut last_resort =
             self.bad_paths
@@ -1434,6 +1444,7 @@ mod bucket_tests {
             keys: StaticKeys::generate(),
             network_id: "home".into(),
             psk: None,
+            ipv6: false,
         };
         let p = WirePeer::bind(cfg, "127.0.0.1:0".parse().unwrap())
             .await

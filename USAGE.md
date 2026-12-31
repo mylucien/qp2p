@@ -445,7 +445,22 @@ qp2p config set routes 192.168.1.0/24,192.168.2.0/24
 qp2p config unset mtu            # 回到默认
 ```
 
-可用项：`worker` `admin_secret` `node_name` `listen` `mtu` `dev` `stun` `routes` `psk` `busy_poll` `window` `ip`。
+可用项：`worker` `admin_secret` `node_name` `listen` `mtu` `dev` `stun` `routes` `psk` `ipv6` `busy_poll` `window` `ip`。
+
+### IPv6（可选，默认关闭）
+
+默认只走 IPv4：不建立 IPv6 socket、不上报 IPv6 候选、对端报来的 IPv6 地址也不尝试。
+跨运营商 IPv6 常见「能握手但持续丢包/几秒后单向黑洞」，默认关掉最稳。需要走 IPv6
+（例如两端在同一运营商的 v6 网络里）时打开，两端各自打开才生效：
+
+```bash
+qp2p config set ipv6 on     # 开（也可写 true / 1）
+qp2p config set ipv6 off    # 关（默认）
+qp2p config unset ipv6      # 回到默认（关）
+```
+
+- 打开后只上报默认路由的 IPv6 出口地址（不会再报 DOWN 接口上的下发前缀或 ULA）。
+- Windows 图形界面有「启用 IPv6（默认关闭）」勾选框；安卓在右上角「高级 → 网络 → 启用 IPv6」。
 
 ### 通行口令（可选）
 

@@ -58,6 +58,7 @@ const ID_IP: i32 = 103;
 const ID_MTU: i32 = 104;
 const ID_IDLE: i32 = 105;
 const ID_PSK: i32 = 106;
+const ID_IPV6: i32 = 107;
 const ID_CONNECT: i32 = 110;
 const ID_SAVE: i32 = 111;
 const ID_OPEN_DIR: i32 = 112;
@@ -72,6 +73,9 @@ const CMD_QUIT: i32 = 4;
 
 // edit 的消息码，windows-sys 没给这些宏
 const ES_PASSWORD: u32 = 0x0020;
+const BS_AUTOCHECKBOX: u32 = 0x0000_0003;
+const BM_GETCHECK: u32 = 0x00F0;
+const BM_SETCHECK: u32 = 0x00F1;
 const EM_SETSEL: u32 = 0x00B1;
 const EM_REPLACESEL: u32 = 0x00C2;
 const NIIF_INFO: u32 = 0x0000_0001;
@@ -90,6 +94,7 @@ struct Ui {
     mtu: HWND,
     idle: HWND,
     psk: HWND,
+    ipv6: HWND,
     connect: HWND,
     status: HWND,
     log: HWND,
@@ -220,7 +225,7 @@ pub fn run(state: State) -> Result<()> {
             left: 0,
             top: 0,
             right: (620.0 * scale) as i32,
-            bottom: (526.0 * scale) as i32,
+            bottom: (556.0 * scale) as i32,
         };
         AdjustWindowRect(&mut rect, style, 0);
         let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
@@ -408,24 +413,45 @@ fn build_ui(state: State, main: HWND, icon: HANDLE, scale: f32) -> Ui {
         0,
     );
 
-    mk!("STATIC", "MTU", 0, M, 184, 40, RH, 0);
+    let ipv6 = mk!(
+        "BUTTON",
+        "启用 IPv6（默认关闭）",
+        WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+        M,
+        176,
+        180,
+        RH,
+        ID_IPV6,
+    );
+    mk!(
+        "STATIC",
+        "关闭时只用 IPv4，也不上报 IPv6 候选",
+        0,
+        M + 190,
+        180,
+        400,
+        20,
+        0,
+    );
+
+    mk!("STATIC", "MTU", 0, M, 216, 40, RH, 0);
     let mtu = mk!(
         "EDIT",
         "1380",
         WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
         M + 40,
-        182,
+        214,
         70,
         RH,
         ID_MTU,
     );
-    mk!("STATIC", "空闲断开（秒）", 0, M + 138, 184, 92, RH, 0);
+    mk!("STATIC", "空闲断开（秒）", 0, M + 138, 216, 92, RH, 0);
     let idle = mk!(
         "EDIT",
         "0",
         WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
         M + 232,
-        182,
+        214,
         70,
         RH,
         ID_IDLE,
@@ -435,7 +461,7 @@ fn build_ui(state: State, main: HWND, icon: HANDLE, scale: f32) -> Ui {
         "0 = 从不断开（桌面建议 0，手机场景可填 600）",
         0,
         M + 312,
-        186,
+        218,
         280,
         20,
         0,
@@ -447,7 +473,7 @@ fn build_ui(state: State, main: HWND, icon: HANDLE, scale: f32) -> Ui {
         "连接",
         WS_TABSTOP | BS_PUSHBUTTON as u32,
         M,
-        220,
+        252,
         bw,
         30,
         ID_CONNECT,
@@ -457,7 +483,7 @@ fn build_ui(state: State, main: HWND, icon: HANDLE, scale: f32) -> Ui {
         "仅保存",
         WS_TABSTOP | BS_PUSHBUTTON as u32,
         M + 118,
-        220,
+        252,
         bw,
         30,
         ID_SAVE,
@@ -467,7 +493,7 @@ fn build_ui(state: State, main: HWND, icon: HANDLE, scale: f32) -> Ui {
         "打开数据目录",
         WS_TABSTOP | BS_PUSHBUTTON as u32,
         M + 236,
-        220,
+        252,
         bw + 20,
         30,
         ID_OPEN_DIR,
@@ -477,20 +503,20 @@ fn build_ui(state: State, main: HWND, icon: HANDLE, scale: f32) -> Ui {
         "收进托盘",
         WS_TABSTOP | BS_PUSHBUTTON as u32,
         M + 374,
-        220,
+        252,
         bw,
         30,
         ID_HIDE,
     );
 
-    let status = mk!("STATIC", "未连接", 0, M, 264, 588, 24, ID_STATUS);
-    mk!("STATIC", "日志", 0, M, 296, 60, 18, 0);
+    let status = mk!("STATIC", "未连接", 0, M, 296, 588, 24, ID_STATUS);
+    mk!("STATIC", "日志", 0, M, 328, 60, 18, 0);
     let log = mk!(
         "EDIT",
         "",
         WS_BORDER | WS_VSCROLL | ES_MULTILINE as u32 | ES_AUTOVSCROLL as u32 | ES_READONLY as u32,
         M,
-        316,
+        348,
         588,
         170,
         ID_LOG,
@@ -513,6 +539,7 @@ fn build_ui(state: State, main: HWND, icon: HANDLE, scale: f32) -> Ui {
         mtu,
         idle,
         psk,
+        ipv6,
         connect,
         status,
         log,
@@ -552,6 +579,10 @@ fn load_config_into_ui() {
         set_text(ui.mtu, &values.mtu.to_string());
         set_text(ui.idle, &values.idle.to_string());
         set_text(ui.psk, "");
+        // BM_SETCHECK：BST_CHECKED = 1
+        unsafe {
+            SendMessageW(ui.ipv6, BM_SETCHECK, usize::from(values.ipv6), 0);
+        }
     });
 }
 
@@ -570,7 +601,10 @@ fn apply_form(ui: &Ui) -> Result<String> {
     }
     let idle = text_of(ui.idle).parse::<u64>().unwrap_or(0);
     let psk = text_of(ui.psk);
-    gui::apply_form(&ui.state, &worker, &token, &name, &ip, mtu, idle, &psk)?;
+    let ipv6 = unsafe { SendMessageW(ui.ipv6, BM_GETCHECK, 0, 0) } != 0;
+    gui::apply_form(
+        &ui.state, &worker, &token, &name, &ip, mtu, idle, &psk, ipv6,
+    )?;
     // 保存成功后清空口令框，免得明文一直停在界面上
     set_text(ui.psk, "");
     Ok("已保存".to_string())

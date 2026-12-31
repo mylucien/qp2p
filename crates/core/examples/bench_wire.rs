@@ -21,6 +21,7 @@ async fn main() -> anyhow::Result<()> {
             keys: keys(me),
             network_id: "bench".into(),
             psk: None,
+            ipv6: false,
         },
         "0.0.0.0:7000".parse()?,
     )

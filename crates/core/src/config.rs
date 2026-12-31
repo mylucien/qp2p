@@ -73,6 +73,13 @@ pub struct Config {
     pub routes: Vec<String>,
     #[serde(default = "default_true")]
     pub upnp: bool,
+    /// 是否启用 IPv6：上报 IPv6 候选、接受 IPv6 握手。**默认关闭，只走 IPv4**。
+    ///
+    /// 跨运营商 IPv6 常见「能握手但持续丢包/几秒后单向黑洞」，而且丢包不会触发
+    /// 会话摘除，会话会一直卡在 v6 上；默认关掉最稳。同一运营商内需要走 v6 的
+    /// 节点各自打开即可（不开的节点仍能用 v4 与别人互通）。
+    #[serde(default)]
+    pub ipv6: bool,
     /// 预共享密钥（口令经 Argon2id 派生后的 hex，不存口令本身）。同网络所有节点要一致。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub psk_key: Option<String>,
@@ -146,6 +153,7 @@ impl std::fmt::Debug for Config {
             .field("dev", &self.dev)
             .field("routes", &self.routes)
             .field("upnp", &self.upnp)
+            .field("ipv6", &self.ipv6)
             .field("network", &self.network)
             .finish()
     }
@@ -250,6 +258,7 @@ impl Default for Config {
             dev: None,
             routes: Vec::new(),
             upnp: true,
+            ipv6: false,
             psk_key: None,
             busy_poll: None,
             window: None,
@@ -436,6 +445,7 @@ mod tests {
         let config = Config::from_toml("").unwrap();
         assert_eq!(config.listen, format!("0.0.0.0:{}", crate::DEFAULT_PORT));
         assert!(config.upnp);
+        assert!(!config.ipv6, "IPv6 默认关闭");
         assert!(config.network.is_none());
         assert_eq!(config.stun.len(), 3);
         assert!(

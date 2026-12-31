@@ -26,6 +26,8 @@ object AppConfig {
     const val KEY_MTU = "mtu"
     const val KEY_BIND_PORT = "bind_port"
     const val KEY_UPNP = "upnp"
+    /** 是否启用 IPv6；默认关，只走 IPv4 */
+    const val KEY_IPV6 = "ipv6"
     /** 可选通行口令（秘密，经 Secrets 加密存盘） */
     const val KEY_PSK = "psk"
     const val KEY_STUN = "stun"
@@ -43,6 +45,7 @@ object AppConfig {
         mtu: Int = MTU_DEFAULT,
         bindPort: Int = 0,
         upnp: Boolean = true,
+        ipv6: Boolean = false,
         psk: String = "",
         stun: String = "",
         lanEnabled: Boolean = false,
@@ -62,6 +65,7 @@ object AppConfig {
         // 保持在线就传 0，内核按"永不休眠"处理
         json.put("idle_secs", if (keepOnline) 0 else idleMinutes * 60)
         json.put("upnp", upnp)
+        json.put("ipv6", ipv6)
         // 口令留空就不传：内核按"纯 Noise"处理
         if (psk.isNotEmpty()) json.put("psk", psk)
         // 留空就用内核的默认 STUN 列表，别把空数组传下去覆盖掉
@@ -135,6 +139,7 @@ object AppConfig {
             mtu = prefs.getInt(KEY_MTU, MTU_DEFAULT),
             bindPort = prefs.getInt(KEY_BIND_PORT, 0),
             upnp = prefs.getBoolean(KEY_UPNP, true),
+            ipv6 = prefs.getBoolean(KEY_IPV6, false),
             psk = Secrets.get(context, KEY_PSK),
             stun = prefs.getString(KEY_STUN, "").orEmpty(),
             lanEnabled = prefs.getBoolean(KEY_LAN_ENABLED, false),

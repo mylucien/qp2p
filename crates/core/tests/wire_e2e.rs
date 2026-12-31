@@ -13,6 +13,7 @@ fn config(keys: StaticKeys) -> WireConfig {
         keys,
         network_id: "home".to_string(),
         psk: None,
+        ipv6: false,
     }
 }
 
@@ -153,6 +154,7 @@ async fn wrong_network_is_not_recognised() {
             keys: a_keys,
             network_id: "other-net".to_string(),
             psk: None,
+            ipv6: false,
         },
         "127.0.0.1:0".parse().unwrap(),
     )

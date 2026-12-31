@@ -344,6 +344,39 @@ class AdvancedActivity : Activity() {
             }
         )
 
+        body.addView(
+            LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(44)
+                addView(
+                    TextView(this@AdvancedActivity).apply {
+                        text = "启用 IPv6"
+                        textSize = 15f
+                        setTextColor(INK)
+                    },
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+                )
+                addView(
+                    tintedSwitch().apply {
+                        isChecked = prefs.getBoolean(AppConfig.KEY_IPV6, false)
+                        setOnCheckedChangeListener { _, checked ->
+                            prefs.edit().putBoolean(AppConfig.KEY_IPV6, checked).apply()
+                            notifyNeedReconnect()
+                        }
+                    }
+                )
+            }
+        )
+        body.addView(
+            TextView(this).apply {
+                text = "默认关闭：只用 IPv4，也不上报 IPv6 地址；同一运营商的两端可各自打开"
+                textSize = 12f
+                setTextColor(MUTED)
+                setPadding(0, 0, 0, dp(4))
+            }
+        )
+
         body.addView(pickerRow("通行口令", pskText()))
 
         body.addView(

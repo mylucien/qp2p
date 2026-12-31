@@ -168,6 +168,9 @@ pub struct StartConfig {
     /// 可选通行口令：同网络两端一致才握手成功（由 Argon2id 派生 psk）。
     #[serde(default)]
     pub psk: Option<String>,
+    /// 是否启用 IPv6。默认关闭，只走 IPv4（界面上是「高级 → 网络 → 启用 IPv6」）。
+    #[serde(default)]
+    pub ipv6: bool,
     /// 单流接收窗口（字节）。不填 = auto：按物理内存分级（< 1 GB 用 1 MB）。
     #[serde(default)]
     pub window: Option<u32>,
@@ -436,6 +439,7 @@ pub fn prepare(config: StartConfig) -> Result<PreparedInfo> {
                 keys,
                 network_id,
                 psk,
+                ipv6: config.ipv6,
             },
             bind,
         )
