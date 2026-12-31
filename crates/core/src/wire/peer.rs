@@ -220,15 +220,13 @@ struct Pending {
     /// IPv6 候选是否已经放行（没 IPv4 时一开始就为 true，否则要等够
     /// `V6_DEFER` 才放行）。放行后新学到的 IPv6 候选才会立刻发探针。
     v6_active: bool,
+    /// 冷却中的 v6：别的路迟迟没应答才用
+    last_resort: Vec<SocketAddr>,
 }
 
-/// IPv6 候选延后多久才补发。给 IPv4 直连和信令撮合（punch_request 引发的
-/// 对端主动握手，实测约 300ms~1s）留够时间；IPv4 真不通时再靠 IPv6 兜底。
-///
-/// 典型事故：我方 v4 探针打不进对端（对端防火墙/NAT），对端收到撮合后
-/// 主动从 v4 打回来；如果 v6 补发抢在这条 v4 握手之前到，对端会应答 v6，
-/// 选中一条跨运营商 v6 黑洞路径，用几秒就失联，然后反复重连。
-const V6_DEFER: Duration = Duration::from_millis(1000);
+/// IPv6 候选延后多久才补发（RFC 8305 推荐的 250ms）。v4 直连能通时它先回来；
+/// v6 若抢先但是条黑洞路径，靠 `BadPaths` 记住，不会反复踩。
+const V6_DEFER: Duration = Duration::from_millis(250);
 
 /// 正在握手时缓存的内层包。
 struct Hold {
@@ -285,6 +283,7 @@ pub struct WirePeer {
     sent_packets: AtomicU64,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     rx: Mutex<RxBatch>,
+    bad_paths: Mutex<super::bad_path::BadPaths>,
     cloak: header::Cloak,
     /// 虚拟网段。发往这里的握手会套进隧道自己，一律不用
     tunnel_net: std::sync::OnceLock<crate::route::Cidr>,
@@ -328,6 +327,7 @@ impl WirePeer {
             stun_waiters: Mutex::new(HashMap::new()),
             sent_packets: AtomicU64::new(0),
             waker: Default::default(),
+            bad_paths: Default::default(),
             cloak,
             tunnel_net: Default::default(),
             rx: Mutex::new(RxBatch {
@@ -385,7 +385,8 @@ impl WirePeer {
     fn spawn_retransmit(&self, index: u32) {
         let me = self.me.clone();
         tokio::spawn(async move {
-            for gap in [200u64, 200, 250, 250, 300, 300, 500, 500] {
+            // 第一拍对齐 V6_DEFER
+            for gap in [250u64, 200, 200, 250, 300, 300, 500, 500] {
                 let jitter = rand::Rng::gen_range(&mut rand::thread_rng(), 0..=60);
                 tokio::time::sleep(Duration::from_millis(gap - 30 + jitter)).await;
                 let Some(peer) = me.upgrade() else { return };
@@ -394,7 +395,9 @@ impl WirePeer {
                 let Some((pkt, endpoints)) = ({
                     let mut pending = peer.pending.lock().await;
                     pending.get_mut(&index).map(|p| {
-                        if !p.v6_active && !p.deferred.is_empty() && p.started.elapsed() >= V6_DEFER
+                        if !p.v6_active
+                            && !p.deferred.is_empty()
+                            && p.started.elapsed() + Duration::from_millis(40) >= V6_DEFER
                         {
                             p.v6_active = true;
                             let deferred = std::mem::take(&mut p.deferred);
@@ -403,6 +406,10 @@ impl WirePeer {
                                     p.endpoints.push(addr);
                                 }
                             }
+                        }
+                        if p.started.elapsed() >= super::bad_path::LAST_RESORT {
+                            let rest = std::mem::take(&mut p.last_resort);
+                            p.endpoints.extend(rest);
                         }
                         (p.pkt.clone(), p.endpoints.clone())
                     })
@@ -438,6 +445,15 @@ impl WirePeer {
         if order.is_empty() {
             anyhow::bail!("候选地址全在虚拟网段里");
         }
+        let mut last_resort =
+            self.bad_paths
+                .lock()
+                .await
+                .filter(remote, &mut order, Instant::now());
+        // 给的地址全在冷却：没别的可选，直接用
+        if order.is_empty() {
+            order = std::mem::take(&mut last_resort);
+        }
         // v4 先发、v6 延后：跨运营商 v6 路径可能是黑洞，不能让它抢先用上
         super::pump::PumpRoutes::prefer_v4(&mut order);
         // 几个触发源（发包、撮合应答、静默恢复）可能挤在一起：并进同一轮，
@@ -460,6 +476,13 @@ impl WirePeer {
                         } else {
                             p.endpoints.push(*addr);
                             send_now.push(*addr);
+                        }
+                    }
+                    // 这一轮过滤出的冷却 v6 也并进已有 pending 的兜底列表，
+                    // 不然合并握手时新学到的坏路径就丢了
+                    for addr in last_resort.drain(..) {
+                        if !p.endpoints.contains(&addr) && !p.last_resort.contains(&addr) {
+                            p.last_resort.push(addr);
                         }
                     }
                     (p.pkt.clone(), send_now)
@@ -510,6 +533,7 @@ impl WirePeer {
                 endpoints: first.clone(),
                 deferred: deferred.clone(),
                 v6_active,
+                last_resort,
             },
         );
         if replaced.is_none() {
@@ -980,6 +1004,12 @@ impl WirePeer {
         }
     }
 
+    /// 换了网络，之前记下的坏路径作废。检测到切网就调，不等长连接连上
+    /// （信令不通时也要放出来；连上后再清会抹掉新网络上刚记下的失败）。
+    pub async fn forget_bad_paths(&self) {
+        self.bad_paths.lock().await.clear();
+    }
+
     /// 本机换了网络：让每个在用的对端从新地址重新打洞。
     pub async fn repunch_all(&self) {
         let live = self.table.lock().await.endpoints();
@@ -1117,6 +1147,14 @@ impl WirePeer {
             return Ok(Incoming::Ignored("init 来自非成员"));
         }
 
+        if self
+            .bad_paths
+            .lock()
+            .await
+            .hold_off(remote, sender, src, Instant::now())
+        {
+            return Ok(Incoming::Ignored("init 来自冷却中的 v6 路径"));
+        }
         // 重传的 init：把上次那条 resp 原样重发，而不是「有会话就装死」。
         //
         // 只按对端公钥一刀切会有两个后果：①resp 丢一次，对端重传的 init 全被吞，
@@ -1323,8 +1361,12 @@ impl WirePeer {
                 tracing::debug!("[wire] 保活发送失败：{e:#}");
             }
         }
-        if suspect > 0 {
-            tracing::info!("[wire] {suspect} 条会话发了没回应，摘掉等重新握手");
+        if !suspect.is_empty() {
+            tracing::info!("[wire] {} 条会话发了没回应，摘掉等重新握手", suspect.len());
+            let mut bad = self.bad_paths.lock().await;
+            for (remote, endpoint) in &suspect {
+                bad.fail(*remote, *endpoint, Instant::now());
+            }
         }
 
         let dropped = self.table.lock().await.drop_idle(idle);

@@ -711,7 +711,9 @@ pub fn dialable_candidate(addr: SocketAddr, public: Option<SocketAddr>) -> bool 
                 return true;
             }
             match public {
-                Some(exit) if exit.is_ipv4() => addr == exit,
+                // 只比 IP（和服务端一致）：同一出口的另一个端口可能是手动端口映射或 UPnP，
+                // 对称 NAT 下那往往是唯一能连进来的地址
+                Some(exit) if exit.is_ipv4() => addr.ip() == exit.ip(),
                 _ => true,
             }
         }
@@ -800,8 +802,8 @@ mod tests {
         assert!(!dialable_candidate(addr("1.2.3.4:51820"), exit));
         // 等于 STUN 出口映射的地址要留（直挂公网 IP 的主机）
         assert!(dialable_candidate(addr("120.231.175.168:55914"), exit));
-        // 同出口 IP 但端口对不上：外部映射是另一个端口，本机这个报上去没用
-        assert!(!dialable_candidate(addr("120.231.175.168:51820"), exit));
+        // 同出口 IP 不同端口也保留：手动端口映射 / UPnP 的地址会在这一端口上
+        assert!(dialable_candidate(addr("120.231.175.168:51820"), exit));
         // 私网、CGNAT（含 172.16~31、100.64~127）一律保留
         for kept in [
             "10.0.0.5:51820",

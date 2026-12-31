@@ -149,7 +149,11 @@ impl Runner {
         let mut waking = false;
         let mut netwatch = crate::netwatch::NetWatch::start();
         let mut net_changed = false;
-        let mut announce_addrs = false;
+        // 换网后还没通过长连接上报新地址：记下换网时刻（10 秒兜底用）
+        let mut announce_since: Option<Instant> = None;
+        // 长连接连上后要发 update 并重新打洞：和上面的兜底计时分开，
+        // 否则 HTTP 兜底先跑掉后 WS 再连上就不会补 update / repunch_all 了
+        let mut announce_on_online = false;
         let mut seen_addrs = local_snapshot(&wire, &local_addrs);
         let mut next_req: i64 = 0;
         // req → 正在等 WS 应答的撮合
@@ -158,6 +162,11 @@ impl Runner {
         let mut pending: Option<WsFeed> = None;
 
         while !self.stop.load(Ordering::Relaxed) {
+            // 换网后长连接迟迟连不上：退回 HTTP 登记上报新地址（只试一次）
+            if announce_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(10)) {
+                announce_since = None;
+                force_register = true;
+            }
             // 0) 长连接需要时重建（服务端没有 DO 时按长退避探测）
             if ws_run.is_none() && !ws_retry_at.is_some_and(|t| Instant::now() < t) {
                 ws_run = Some(start_ws_with(&client, &identity, cursor, &["lazy"]));
@@ -222,7 +231,8 @@ impl Runner {
                         }
                     }
                     WsFeed::Online => {
-                        if std::mem::take(&mut announce_addrs) {
+                        announce_since = None;
+                        if std::mem::take(&mut announce_on_online) {
                             let update = serde_json::json!({
                                 "t": "update",
                                 "candidates": candidates_of(&wire, public, &local_addrs),
@@ -322,6 +332,7 @@ impl Runner {
                         now = again;
                     }
                     seen_addrs = now;
+                    wire.forget_bad_paths().await;
                     // 真实切网：重问 STUN 拿新映射；失败就保留旧值（别把候选清空）
                     let obs = wire.stun_probe(&stun_servers, STUN_TIMEOUT).await;
                     if !obs.is_empty() {
@@ -341,8 +352,11 @@ impl Runner {
                     ws_run = None;
                     ws_up = false;
                     ws_retry_at = None;
-                    announce_addrs = true;
-                    force_register = true;
+                    // 这里不 register：它是同步等待的 HTTP 请求，连接池里绑着旧地址的
+                    // 连接要超时十几秒，整个控制循环（含打洞）都会卡住。
+                    // 新地址由长连接连上后的 update 上报；10 秒还连不上才 HTTP 兜底。
+                    announce_since = Some(Instant::now());
+                    announce_on_online = true;
                     // 上面发出的唤醒下一轮立刻处理
                     continue;
                 }
@@ -547,11 +561,16 @@ impl Runner {
             }
 
             // 4) 等下一轮：事件来了立刻醒，否则按「有没有对端还没连上」选节拍
-            let period = if any_peer_unconnected(&wire, &dir).await {
+            let mut period = if any_peer_unconnected(&wire, &dir).await {
                 TICK_ACTIVE
             } else {
                 TICK_IDLE
             };
+            // 换网后等 WS 上报有 10 秒兜底：别让空闲时的 30 秒节拍拖慢兜底
+            if let Some(since) = announce_since {
+                let left = Duration::from_secs(10).saturating_sub(since.elapsed());
+                period = period.min(left.max(Duration::from_millis(20)));
+            }
             let closed = match ws_run.as_mut() {
                 Some(run) => tokio::select! {
                     _ = tokio::time::sleep(period) => false,

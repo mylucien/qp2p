@@ -389,25 +389,29 @@ impl SessionTable {
         }
     }
 
-    pub fn maintain(&mut self, now: Instant) -> (Vec<(SocketAddr, [u8; 32])>, usize) {
+    #[allow(clippy::type_complexity)]
+    pub fn maintain(
+        &mut self,
+        now: Instant,
+    ) -> (Vec<(SocketAddr, [u8; 32])>, Vec<([u8; 32], SocketAddr)>) {
         let keepalive = self
             .current()
             .filter(|s| s.needs_keepalive(now))
             .map(|s| (s.endpoint, s.remote_public))
             .collect();
-        let suspect: Vec<[u8; 32]> = self
+        let suspect: Vec<([u8; 32], SocketAddr)> = self
             .current()
             .filter(|s| s.suspicious(now))
-            .map(|s| s.remote_public)
+            .map(|s| (s.remote_public, s.endpoint))
             .collect();
-        for remote in &suspect {
+        for (remote, _) in &suspect {
             tracing::info!(
                 "[sess] 摘除会话 remote={}：发了没回应",
                 hex::encode(&remote[..4])
             );
             self.remove_remote(remote);
         }
-        (keepalive, suspect.len())
+        (keepalive, suspect)
     }
 
     /// 丢掉空闲太久的会话（不检测、不保活，下次有包再握）。
