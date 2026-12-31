@@ -323,17 +323,30 @@ impl SessionTable {
 
     /// 某条会话解密成功后调用。
     ///
-    /// 不管来包落在哪个槽（current / next / previous），都把它提为 current：
+    /// 来包落在 current / next，或落在**还年轻**的 previous 上，都把它提为 current：
     /// 双方同时发起握手时会各有一把「自己发起」的会话，各自都往自己的那把发；
     /// 如果只提升 next，对端在另一把上发来的数据不会改变我方发包选的那把，
     /// 于是两边永远发在两个不同的会话上，回包互相解不开，3 秒后双双判黑洞。
     /// 跟随对端实际用来发包的会话（WireGuard 的做法），两边自然收敛到同一把。
+    ///
+    /// 例外：已经到重协商年龄（`>= REKEY_AFTER`）的旧 previous **不再**把 current
+    /// 抢回去。重协商刚把新会话设成 current、对端还在旧会话上发包时，如果旧会话
+    /// 一收到包就提回 current，下一拍 `due_rekey` 又看到旧会话到龄 → 每秒重握手
+    /// 一次（2026-12-31 实测日志每秒一条「直连已建立」）。旧会话仍照常收包
+    /// （previous 槽能解密），只是发包继续用新会话，直到对端也切到新会话。
     pub fn heard(&mut self, remote: &[u8; 32], index: u32, data: bool) {
         let Some(slots) = self.by_remote.get(remote).copied() else {
             return;
         };
         if slots.current != index {
-            self.promote(*remote, index);
+            let promote = slots.next == Some(index)
+                || self
+                    .by_index
+                    .get(&index)
+                    .is_some_and(|s| s.age() < REKEY_AFTER);
+            if promote {
+                self.promote(*remote, index);
+            }
         }
         if let Some(session) = self.by_index.get_mut(&index) {
             session.heard(data);
@@ -648,6 +661,44 @@ mod tests {
             "被提升的 previous 不能被误删"
         );
         assert!(table.by_index(second).is_some());
+    }
+
+    #[test]
+    fn stale_previous_session_must_not_win_back_current() {
+        let a = StaticKeys::generate();
+        let b = StaticKeys::generate();
+        let pro = prologue("home");
+        let psk = default_psk("home", b.public());
+        let build = || {
+            let mut init = Handshake::initiator(&a, b.public(), &psk, &pro).unwrap();
+            let mut resp = Handshake::responder(&b, &psk, &pro).unwrap();
+            let mut buf = [0u8; 256];
+            let n = init.write_message(&[], &mut buf).unwrap();
+            let mut payload = [0u8; 256];
+            resp.read_message(&buf[..n], &mut payload).unwrap();
+            let n2 = resp.write_message(&[], &mut buf).unwrap();
+            init.read_message(&buf[..n2], &mut payload).unwrap();
+            init.into_transport().unwrap()
+        };
+
+        let mut table = SessionTable::default();
+        let old = table.fresh_index();
+        table.insert(Session::new(old, 1, *b.public(), endpoint(), build()));
+        // 旧会话到龄：本该被重协商替换
+        table.by_index(old).unwrap().established =
+            Instant::now() - REKEY_AFTER - Duration::from_secs(1);
+        let new = table.fresh_index();
+        table.insert(Session::new(new, 2, *b.public(), endpoint(), build()));
+        assert_eq!(table.by_remote(b.public()).unwrap().local_index, new);
+
+        // 对端还在旧会话上发包：旧会话能收，但 current 必须保持新会话
+        table.heard(b.public(), old, true);
+        assert_eq!(
+            table.by_remote(b.public()).unwrap().local_index,
+            new,
+            "到龄的旧 previous 不能抢回 current"
+        );
+        assert!(table.by_index(old).is_some(), "旧会话仍要能收在途包");
     }
 
     #[test]

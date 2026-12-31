@@ -152,13 +152,24 @@ pub async fn run(
                         }
                     }
                 }
-                Ok(Incoming::Handshake { remote, endpoint }) => {
-                    tracing::info!(
-                        "[wire] 握手完成：{} @ {endpoint}",
-                        hex::encode(&remote[..8])
-                    );
-                    if let Some(cb) = &notice {
-                        cb(remote, endpoint);
+                Ok(Incoming::Handshake {
+                    remote,
+                    endpoint,
+                    first,
+                }) => {
+                    if first {
+                        tracing::info!(
+                            "[wire] 握手完成：{} @ {endpoint}",
+                            hex::encode(&remote[..8])
+                        );
+                        if let Some(cb) = &notice {
+                            cb(remote, endpoint);
+                        }
+                    } else {
+                        tracing::debug!(
+                            "[wire] 重协商完成：{} @ {endpoint}",
+                            hex::encode(&remote[..8])
+                        );
                     }
                 }
                 Ok(Incoming::Ignored(reason)) => {

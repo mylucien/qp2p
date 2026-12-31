@@ -171,6 +171,9 @@ pub enum Incoming {
     Handshake {
         remote: [u8; 32],
         endpoint: SocketAddr,
+        /// 此前没有可用会话（首次建连 / 断线后恢复）。重协商与并发握手的
+        /// 第二把为 `false`，上层不应重复提示「直连已建立」。
+        first: bool,
     },
     /// 不需要处理的包（原因仅用于日志，不回包）。
     Ignored(&'static str),
@@ -1192,13 +1195,12 @@ impl WirePeer {
             "[wire] 收到 init：remote={} local_idx={local_index:#x} remote_idx={sender:#x} src={src}",
             hex::encode(&remote[..4]),
         );
-        self.table.lock().await.insert_responder(Session::new(
-            local_index,
-            sender,
-            remote,
-            src,
-            transport,
-        ));
+        let first = {
+            let mut table = self.table.lock().await;
+            let first = table.usable(&remote) != Some(true);
+            table.insert_responder(Session::new(local_index, sender, remote, src, transport));
+            first
+        };
         self.resps.lock().await.insert(
             remote,
             RecentResp {
@@ -1212,6 +1214,7 @@ impl WirePeer {
         Ok(Incoming::Handshake {
             remote,
             endpoint: src,
+            first,
         })
     }
 
@@ -1269,10 +1272,12 @@ impl WirePeer {
             "[wire] 收到 resp：remote={} local_idx={local_index:#x} remote_idx={sender:#x} src={src}",
             hex::encode(&remote[..4]),
         );
-        self.table
-            .lock()
-            .await
-            .insert(Session::new(local_index, sender, remote, src, transport));
+        let first = {
+            let mut table = self.table.lock().await;
+            let first = table.usable(&remote) != Some(true);
+            table.insert(Session::new(local_index, sender, remote, src, transport));
+            first
+        };
         // 手上没有待发数据也要发一个空包：responder 靠它确认这把新会话
         if !self.hold.lock().await.contains_key(&remote) {
             if let Err(e) = self.send_keepalive(&remote).await {
@@ -1284,6 +1289,7 @@ impl WirePeer {
         Ok(Incoming::Handshake {
             remote,
             endpoint: src,
+            first,
         })
     }
 
