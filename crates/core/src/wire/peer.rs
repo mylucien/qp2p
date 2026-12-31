@@ -227,9 +227,15 @@ struct Pending {
     last_resort: Vec<SocketAddr>,
 }
 
-/// IPv6 候选延后多久才补发（RFC 8305 推荐的 250ms）。v4 直连能通时它先回来；
-/// v6 若抢先但是条黑洞路径，靠 `BadPaths` 记住，不会反复踩。
-const V6_DEFER: Duration = Duration::from_millis(250);
+/// IPv6 候选延后多久才补发。
+///
+/// 不要按 RFC 8305 的 250ms：v4 的 resp 只要丢一次，250ms 一到对端就会把同一
+/// 个 init 从 v6 再发一遍；应答方按缓存把 resp 从 v6 源地址重发回去，发起方
+/// 就会把会话端点选成 v6。跨运营商 v6 即使能通也常带 20~30% 丢包（实测
+/// 2026-12-31 17:06：Windows ↔ 106/192.168.1.1 整条会话被切到 v6 后持续丢包），
+/// 而且这种「半死」路径不会触发 3 秒摘除，会话就一直卡在 v6 上。
+/// 1 秒内 v4 有多次重传机会（250/450/700ms 左右），足够把丢一次的 resp 补回来。
+const V6_DEFER: Duration = Duration::from_millis(1000);
 
 /// 正在握手时缓存的内层包。
 struct Hold {

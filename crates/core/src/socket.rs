@@ -612,7 +612,7 @@ fn pick_usable_v6(
 /// 本机可用的 IPv6 候选（数据面 v2 用）：只取默认路由的出口地址。
 ///
 /// 以前会把所有非回环/非链路本地的 v6 都报上去（`br-lan` 上 DOWN 掉的下发
-/// /60、ULA 全算），对端在 250ms 延后时把探针撒到这些地址上，回包源地址
+/// /60、ULA 全算），对端延后试 v6 时把探针撒到这些地址上，回包源地址
 /// 可能不匹配、或者干脆没人应答。现在只报 [`primary_ipv6`] 选出的那一个。
 pub fn local_v6_candidates(port: u16) -> Vec<SocketAddr> {
     let mut out = Vec::new();

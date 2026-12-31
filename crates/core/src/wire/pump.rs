@@ -63,9 +63,9 @@ impl PumpRoutes {
     /// 跨运营商时 IPv6 直连未必通（实测 CMCC ↔ 电信 v6 路径单向丢包/黑洞，
     /// 握手能过、数据全掉），如果 IPv6 探针和 IPv4 一起发、谁先回包就用谁，
     /// 经常选中这条坏 v6 路径，3 秒判定黑洞后才回退到 v4，表现为每几秒卡死。
-    /// 所以 `connect` 会先只向 v4 候选发探针，把 v6 延后到约 250ms 仍无应答时
+    /// 所以 `connect` 会先只向 v4 候选发探针，把 v6 延后到约 1 秒仍无应答时
     /// 再补发（见 `spawn_retransmit`），两端都在同一运营商 v6 网络时仍能切到
-    /// v6 直连，只是慢 250ms。
+    /// v6 直连，只是慢 1 秒。
     pub fn prefer_v4(addr: &mut [SocketAddr]) {
         addr.sort_by_key(|a| !a.is_ipv4());
     }
