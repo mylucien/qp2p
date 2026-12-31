@@ -565,30 +565,75 @@ fn host_candidates(
     out
 }
 
-/// 本机全局 / ULA IPv6 地址（数据面 v2 的 v6 候选）。
+/// 默认路由选出的 IPv6 出口地址（不发包，只让内核按路由做源地址选择）。
 ///
-/// 只取 `is_global` 意义上的地址：回环、链路本地（`fe80::/10`，必须带 scope，
-/// 跨机器没意义）、以及临时地址之外的都要，但**排除 `::1` 与链路本地**。
+/// 多网卡/多前缀的机器上（路由器常见：`pppoe-wan` 上一个全局地址，已经 DOWN 的
+/// `br-lan` 上还挂着下发的 /60 和 ULA），只有出口地址从外面能打进来、内核回包时
+/// 也用它做源地址。连一个全球单播目标再读 `local_addr` 就能拿到它，不需要真的
+/// 发包。没有 IPv6 默认路由时返回 `None`。
+pub fn primary_ipv6() -> Option<Ipv6Addr> {
+    const TARGETS: [&str; 2] = ["[2606:4700:4700::1111]:53", "[2400:3200::1]:53"];
+    for target in TARGETS {
+        let Ok(dst) = target.parse::<SocketAddr>() else {
+            continue;
+        };
+        let Ok(sock) = std::net::UdpSocket::bind("[::]:0") else {
+            continue;
+        };
+        if sock.connect(dst).is_err() {
+            continue;
+        }
+        if let Ok(local) = sock.local_addr() {
+            if let IpAddr::V6(ip) = local.ip() {
+                if is_dialable_v6(ip) {
+                    return Some(ip);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 从枚举到的本机 IPv6 地址里只留默认路由出口那一个。
+///
+/// 别的地址（DOWN 接口上的下发前缀/ULA、tentative 地址、临时地址等）对端打过来
+/// 不一定可达，或者回包源地址对不上；只报内核实际会用来出站的地址。
+/// 没有出口地址时一个都不报。
+fn pick_usable_v6(
+    found: impl Iterator<Item = Ipv6Addr>,
+    egress: Option<Ipv6Addr>,
+) -> Vec<Ipv6Addr> {
+    let Some(egress) = egress else {
+        return Vec::new();
+    };
+    found.filter(|ip| *ip == egress).collect()
+}
+
+/// 本机可用的 IPv6 候选（数据面 v2 用）：只取默认路由的出口地址。
+///
+/// 以前会把所有非回环/非链路本地的 v6 都报上去（`br-lan` 上 DOWN 掉的下发
+/// /60、ULA 全算），对端在 250ms 延后时把探针撒到这些地址上，回包源地址
+/// 可能不匹配、或者干脆没人应答。现在只报 [`primary_ipv6`] 选出的那一个。
 pub fn local_v6_candidates(port: u16) -> Vec<SocketAddr> {
     let mut out = Vec::new();
     #[cfg(not(target_os = "android"))]
     {
+        let egress = primary_ipv6();
+        if egress.is_none() {
+            return out;
+        }
         if let Ok(interfaces) = if_addrs::get_if_addrs() {
-            for iface in interfaces {
+            let found = interfaces.into_iter().filter_map(|iface| {
                 if iface.is_loopback() {
-                    continue;
+                    return None;
                 }
-                if let IpAddr::V6(v6) = iface.ip() {
-                    // 链路本地（fe80::/10）跨机器不可用，且要带 scope id
-                    let first = v6.segments()[0];
-                    if (first & 0xffc0) == 0xfe80 {
-                        continue;
-                    }
-                    if v6.is_unspecified() || v6.is_loopback() {
-                        continue;
-                    }
-                    out.push(SocketAddr::new(IpAddr::V6(v6), port));
+                match iface.ip() {
+                    IpAddr::V6(v6) => Some(v6),
+                    IpAddr::V4(_) => None,
                 }
+            });
+            for v6 in pick_usable_v6(found, egress) {
+                out.push(SocketAddr::new(IpAddr::V6(v6), port));
             }
         }
     }
@@ -838,6 +883,26 @@ mod tests {
         assert!(dialable_candidate(addr("172.46.9.183:51820"), v6_exit));
         // 无论有没有公网映射，保留段与链路本地都不报
         assert!(!dialable_candidate(addr("169.254.1.1:51820"), None));
+    }
+
+    #[test]
+    fn only_egress_ipv6_is_published() {
+        let egress: Ipv6Addr = "2409:8a56:2208:777:d8fe:b4:5056:c604".parse().unwrap();
+        let found = [
+            egress,
+            // br-lan（DOWN）上挂着的下发 /60 与 ULA，都不该上报
+            "2409:8a56:2280:2c0::1".parse().unwrap(),
+            "fd40:d774:e8a2::1".parse().unwrap(),
+        ];
+        assert_eq!(
+            pick_usable_v6(found.into_iter(), Some(egress)),
+            vec![egress]
+        );
+        // 没有 IPv6 默认路由：一个都不报
+        assert!(pick_usable_v6(found.into_iter(), None).is_empty());
+        // 出口地址不在枚举结果里（地址刚过期等）：也不能把别的地址报出去
+        let other: Ipv6Addr = "240e::1".parse().unwrap();
+        assert!(pick_usable_v6(found.into_iter(), Some(other)).is_empty());
     }
 
     #[test]
