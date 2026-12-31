@@ -416,7 +416,7 @@ fn build_ui(state: State, main: HWND, icon: HANDLE, scale: f32) -> Ui {
     let ipv6 = mk!(
         "BUTTON",
         "启用 IPv6（默认关闭）",
-        WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+        WS_TABSTOP | BS_AUTOCHECKBOX,
         M,
         176,
         180,
