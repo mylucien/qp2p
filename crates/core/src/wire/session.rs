@@ -166,6 +166,17 @@ impl Session {
         }
     }
 
+    /// 对端在另一把（旧）会话上发来了包：当前会话还没收到过对端，但「对端活着」
+    /// 要记到它头上。保留原来的保活时刻——旧会话连续来包不能把 `keepalive_due`
+    /// 无限往后推，否则新会话永远发不出保活、对端也就一直切不过来。
+    fn peer_heard_on_other(&mut self, data: bool) {
+        let due = self.keepalive_due;
+        self.heard(data);
+        if data {
+            self.keepalive_due = self.keepalive_due.min(due);
+        }
+    }
+
     /// 静默久到 NAT 映射可能已经回收：发包的同时应该并行重新打洞。
     /// 返回 `true` 时记下时间，3 秒内不再重复。
     pub fn take_stale(&mut self) -> bool {
@@ -346,6 +357,10 @@ impl SessionTable {
                     .is_some_and(|s| s.age() < REKEY_AFTER);
             if promote {
                 self.promote(*remote, index);
+            } else if let Some(current) = self.by_index.get_mut(&slots.current) {
+                // 不抢回 current，但对端确实还活着：清掉新会话的可疑计时，并让它
+                // 回一个保活，对端收到后才会切过来
+                current.peer_heard_on_other(data);
             }
         }
         if let Some(session) = self.by_index.get_mut(&index) {
@@ -699,6 +714,69 @@ mod tests {
             "到龄的旧 previous 不能抢回 current"
         );
         assert!(table.by_index(old).is_some(), "旧会话仍要能收在途包");
+    }
+
+    fn rekeyed_table() -> (SessionTable, [u8; 32], u32, u32) {
+        let a = StaticKeys::generate();
+        let b = StaticKeys::generate();
+        let pro = prologue("home");
+        let psk = default_psk("home", b.public());
+        let build = || {
+            let mut init = Handshake::initiator(&a, b.public(), &psk, &pro).unwrap();
+            let mut resp = Handshake::responder(&b, &psk, &pro).unwrap();
+            let (mut buf, mut payload) = ([0u8; 256], [0u8; 256]);
+            let n = init.write_message(&[], &mut buf).unwrap();
+            resp.read_message(&buf[..n], &mut payload).unwrap();
+            let n = resp.write_message(&[], &mut buf).unwrap();
+            init.read_message(&buf[..n], &mut payload).unwrap();
+            init.into_transport().unwrap()
+        };
+        let mut t = SessionTable::default();
+        let old = t.fresh_index();
+        t.insert(Session::new(old, 1, *b.public(), endpoint(), build()));
+        t.by_index(old).unwrap().established =
+            Instant::now() - REKEY_AFTER - Duration::from_secs(1);
+        let new = t.fresh_index();
+        t.insert(Session::new(new, 2, *b.public(), endpoint(), build()));
+        (t, *b.public(), old, new)
+    }
+
+    #[test]
+    fn reply_on_old_session_clears_suspicion_on_current() {
+        let (mut t, peer, old, _) = rekeyed_table();
+        let mut out = [0u8; 64];
+        t.by_remote(&peer).unwrap().seal(b"data", &mut out).unwrap(); // 在新会话上发
+        t.heard(&peer, old, true); // 对端的回应还走在旧会话上
+        let later = Instant::now() + Duration::from_secs(4);
+        assert!(
+            !t.by_remote(&peer).unwrap().suspicious(later),
+            "收到了回应却仍判黑洞"
+        );
+    }
+
+    #[test]
+    fn data_on_old_session_triggers_keepalive_on_current() {
+        let (mut t, peer, old, _) = rekeyed_table();
+        t.heard(&peer, old, true); // 对端没切过来（确认空包丢了），单向往我方发
+        let later = Instant::now() + Duration::from_secs(3);
+        assert!(
+            t.by_remote(&peer).unwrap().needs_keepalive(later),
+            "不会在新会话上发任何东西，对端永远不切换"
+        );
+    }
+
+    #[test]
+    fn continuous_old_session_data_does_not_postpone_keepalive() {
+        let (mut t, peer, old, _) = rekeyed_table();
+        t.heard(&peer, old, true);
+        let due = t.by_remote(&peer).unwrap().keepalive_due;
+        t.heard(&peer, old, true);
+        t.heard(&peer, old, true);
+        assert_eq!(
+            t.by_remote(&peer).unwrap().keepalive_due,
+            due,
+            "旧会话连续来包不能把新会话的保活时刻一直往后推"
+        );
     }
 
     #[test]
