@@ -772,9 +772,9 @@ mod tests {
         let due = t.by_remote(&peer).unwrap().keepalive_due;
         t.heard(&peer, old, true);
         t.heard(&peer, old, true);
-        assert_eq!(
-            t.by_remote(&peer).unwrap().keepalive_due,
-            due,
+        // keepalive_gap 带随机抖动，可能取到更早的时刻，但绝不能晚于最初定下的 due
+        assert!(
+            t.by_remote(&peer).unwrap().keepalive_due <= due,
             "旧会话连续来包不能把新会话的保活时刻一直往后推"
         );
     }
