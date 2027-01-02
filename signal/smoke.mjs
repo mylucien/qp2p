@@ -1099,39 +1099,40 @@ async function runSuite(label, env, expectedStorage, clientIp, opts = {}) {
   );
 
   console.log("\n5. 事件");
-  // 事件只走 WebSocket 推送；这里直接看 DO 里落下了什么（远端模式看不到）
-  const roomOf = () => env.ROOM.roomOf(net);
-  const eventsOf = (node) =>
-    roomOf()
-      .pullEvents(node.nodeId, 0, 500, 0)
-      .map((r) => ({ type: r.type, ...JSON.parse(r.payload) }));
-  const firstPull = { body: { events: eventsOf(bob) } };
-  // 事件流里除了发给 bob 的 punch_request，还有全网广播的 peer_online：按类型分开断言
-  const punches = (firstPull.body.events ?? []).filter((e) => e.type === "punch_request");
-  const presence = (firstPull.body.events ?? []).filter((e) => e.type === "peer_online");
-  check("bob 收到一条 punch_request", punches.length === 1, firstPull.body);
-  check("事件里带发起方的候选", Array.isArray(punches[0]?.candidates), punches[0]);
-  check(
-    "bob 能读到自己注册时的上线广播",
-    presence.some((e) => e.node_id === bob.nodeId && e.candidates?.length > 0),
-    presence,
-  );
-  check(
-    "announce 让候选没变时也广播一次上线",
-    presence.filter((e) => e.node_id === bob.nodeId).length >= 2,
-    presence,
-  );
+  // 事件只走 WebSocket 推送；这里直接看 DO 里落下了什么（远端模式看不到，跳过）
+  if (!remote) {
+    const roomOf = () => env.ROOM.roomOf(net);
+    const eventsOf = (node) =>
+      roomOf()
+        .pullEvents(node.nodeId, 0, 500, 0)
+        .map((r) => ({ type: r.type, ...JSON.parse(r.payload) }));
+    const firstPull = { body: { events: eventsOf(bob) } };
+    // 事件流里除了发给 bob 的 punch_request，还有全网广播的 peer_online：按类型分开断言
+    const punches = (firstPull.body.events ?? []).filter((e) => e.type === "punch_request");
+    const presence = (firstPull.body.events ?? []).filter((e) => e.type === "peer_online");
+    check("bob 收到一条 punch_request", punches.length === 1, firstPull.body);
+    check("事件里带发起方的候选", Array.isArray(punches[0]?.candidates), punches[0]);
+    check(
+      "bob 能读到自己注册时的上线广播",
+      presence.some((e) => e.node_id === bob.nodeId && e.candidates?.length > 0),
+      presence,
+    );
+    check(
+      "announce 让候选没变时也广播一次上线",
+      presence.filter((e) => e.node_id === bob.nodeId).length >= 2,
+      presence,
+    );
+    const alicePull = { body: { events: eventsOf(alice) } };
+    const alicePunches = (alicePull.body.events ?? []).filter((e) => e.type === "punch_request");
+    check("alice 没有收到撮合请求", alicePunches.length === 0, alicePull.body);
+    check(
+      "alice 通过广播得知 bob 上线",
+      (alicePull.body.events ?? []).some((e) => e.type === "peer_online" && e.node_id === bob.nodeId),
+      alicePull.body,
+    );
+  }
   const gone = await call("GET", "/v1/events", { token, query: { node_id: bob.nodeId, since: 0 } });
   check("轮询接口已删除", gone.status === 404 && gone.body.error === "not_found", gone.body);
-
-  const alicePull = { body: { events: eventsOf(alice) } };
-  const alicePunches = (alicePull.body.events ?? []).filter((e) => e.type === "punch_request");
-  check("alice 没有收到撮合请求", alicePunches.length === 0, alicePull.body);
-  check(
-    "alice 通过广播得知 bob 上线",
-    (alicePull.body.events ?? []).some((e) => e.type === "peer_online" && e.node_id === bob.nodeId),
-    alicePull.body,
-  );
 
   console.log("\n6. 离线");
   const wrongLeave = await call("POST", "/v1/leave", {

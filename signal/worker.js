@@ -3433,11 +3433,14 @@ export class NetworkRoom {
     this.sql.exec("DELETE FROM events WHERE created_at < ?", now - EVENT_TTL_MS);
     this.sql.exec("DELETE FROM nonces WHERE created_at < ?", now - EVENT_TTL_MS);
 
-    // 活跃 socket 的节点（已经被新连接替换掉的 superseded 旧连接不算）
+    // 活跃 socket 的节点：已经被新连接替换的旧连接不算；超过 WS_GRACE 没有
+    // 自动应答（ping）的 socket 也不算——半开连接可能一直留在列表里。
     const alive = new Set();
     for (const ws of this.state.getWebSockets?.() ?? []) {
       const a = this.attachment(ws);
-      if (a.node && !a.superseded) alive.add(a.node);
+      if (!a.node || a.superseded) continue;
+      const stamp = this.autoResponseAt(ws) ?? a.joinedAt ?? now;
+      if (now - stamp <= WS_GRACE_MS) alive.add(a.node);
     }
     // 清理前先把在线节点的 last_seen 刷新到现在：纯长连接节点稳态不写库，
     // last_seen 可能停在注册那一刻（几小时前）；不刷新的话长连接一断，
