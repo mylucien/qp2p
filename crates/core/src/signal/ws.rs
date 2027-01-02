@@ -68,6 +68,12 @@ impl HandshakeRejected {
     pub fn is_unsupported(&self) -> bool {
         self.status == 501
     }
+
+    /// 服务端不认这个节点（`404 unknown_node`）：一般是它被僵尸清理误删了，
+    /// 客户端应当立刻重新 register，而不是等下一次定时重报。
+    pub fn is_unknown_node(&self) -> bool {
+        self.status == 404 && self.detail.contains("unknown_node")
+    }
 }
 
 /// 握手成功后服务端下发的第一条消息。
@@ -553,5 +559,36 @@ async fn sleep_until_opt(deadline: Option<Instant>) {
     match deadline {
         Some(t) => tokio::time::sleep_until(tokio::time::Instant::from_std(t)).await,
         None => std::future::pending::<()>().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HandshakeRejected;
+
+    #[test]
+    fn unknown_node_is_its_own_kind_of_rejection() {
+        let unknown = HandshakeRejected {
+            status: 404,
+            detail: r#"{"ok":false,"error":"unknown_node","detail":"先 register 再连 WebSocket"}"#
+                .into(),
+        };
+        assert!(unknown.is_unknown_node());
+        // 不能当成致命错误（停止重连），也不能当成不支持 DO
+        assert!(!unknown.is_auth_failure());
+        assert!(!unknown.is_unsupported());
+
+        let other_404 = HandshakeRejected {
+            status: 404,
+            detail: r#"{"ok":false,"error":"not_found"}"#.into(),
+        };
+        assert!(!other_404.is_unknown_node());
+
+        let auth = HandshakeRejected {
+            status: 403,
+            detail: "unknown_node".into(),
+        };
+        assert!(!auth.is_unknown_node());
+        assert!(auth.is_auth_failure());
     }
 }

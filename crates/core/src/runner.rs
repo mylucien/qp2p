@@ -194,6 +194,7 @@ impl Runner {
 
             // 1) 掏空事件队列
             let mut ws_failure: Option<String> = None;
+            let mut saw_unknown_node = false;
             let mut unsupported = false;
             let mut items: Vec<WsFeed> = pending.take().into_iter().collect();
             if let Some(run) = ws_run.as_mut() {
@@ -252,14 +253,17 @@ impl Runner {
                     }
                     WsFeed::Online => {
                         announce_since = None;
-                        if std::mem::take(&mut announce_on_online) {
-                            let update = serde_json::json!({
+                        // 每次连上都用 update 补报当前候选：attachment 跟着 socket 走，
+                        // 新连接是空的；没有 update 时服务端会回落到 nodes 表里上一次
+                        // HTTP register 留下的旧候选（端口可能早变了）。
+                        // 只发一条 WS 消息，不产生 HTTP 请求也不写库。
+                        if let Some(run) = ws_run.as_ref() {
+                            run.request(serde_json::json!({
                                 "t": "update",
                                 "candidates": candidates_of(&wire, public, &local_addrs),
-                            });
-                            if let Some(run) = ws_run.as_ref() {
-                                run.request(update);
-                            }
+                            }));
+                        }
+                        if std::mem::take(&mut announce_on_online) {
                             last_wake.clear();
                             wire.repunch_all().await;
                         }
@@ -305,6 +309,10 @@ impl Runner {
                     WsFeed::Down(message) => {
                         ws_failure = Some(message);
                     }
+                    WsFeed::UnknownNode(message) => {
+                        saw_unknown_node = true;
+                        ws_failure = Some(message);
+                    }
                 }
             }
 
@@ -337,6 +345,14 @@ impl Runner {
                     ws_run = None;
                     ws_retry_at = Some(Instant::now() + ws_retry_delay);
                     ws_retry_delay = (ws_retry_delay * 2).min(Duration::from_secs(3600));
+                }
+                // 服务端不认这个节点（多半是长连接被误当僵尸清掉了，或者服务端
+                // 数据重建）：立刻重新 register，别等下一次定时/换映射重报——
+                // 那可能要两小时，期间对端完全唤醒不了本节点。
+                // 只在本轮登记没失败过时触发，避免登记持续失败时每秒打 Worker。
+                if saw_unknown_node && register_fails == 0 {
+                    force_register = true;
+                    tracing::info!("[runner] 服务端不认识本节点（unknown_node），立即重新登记");
                 }
             }
 
@@ -415,14 +431,29 @@ impl Runner {
                     }
                     let fresh = stun::pick_mapping(&obs);
                     if fresh.is_some() && fresh != public {
-                        if public.is_some() {
+                        let had_public = public.is_some();
+                        if had_public {
                             tracing::info!("[runner] 公网映射变化 {public:?} → {fresh:?}");
-                            // 新映射可能和旧的一模一样（端口保留型 NAT）：服务端
-                            // 看不出变化，但对端可能已经进了冷却，要求广播一次上线
-                            announce_next = true;
                         }
                         public = fresh;
-                        force_register = true;
+                        // 端口变化优先走长连接 update（不占 HTTP 请求、也不写库）：
+                        // NAT 映射常常撑不到 10 分钟，每次换端口都 HTTP register
+                        // 会让每个节点每天多出上百次 Worker/DO 请求。
+                        // 长连接不在时才退回 HTTP register（它同时带 announce，
+                        // 清掉对端可能残留的冷却）。
+                        let update = serde_json::json!({
+                            "t": "update",
+                            "candidates": candidates_of(&wire, public, &local_addrs),
+                        });
+                        let sent = ws_up && ws_run.as_ref().is_some_and(|run| run.request(update));
+                        if !sent {
+                            if had_public {
+                                // 新映射可能和旧的一模一样（端口保留型 NAT）：服务端
+                                // 看不出变化，但对端可能已经进了冷却，要求广播一次上线
+                                announce_next = true;
+                            }
+                            force_register = true;
+                        }
                     }
                 } else if public.is_none() {
                     tracing::debug!("[runner] STUN 没有回应，先只报内网候选");

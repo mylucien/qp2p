@@ -15,7 +15,7 @@
  *   只粘代码、不绑 DO 的话，所有业务接口都会返回 503 并提示缺 ROOM。
  */
 
-const VERSION = "2.8.18";
+const VERSION = "2.8.19";
 const TOKEN_PREFIX = "qp2p1_";
 
 const OFFLINE_MS = 150_000; // 超过这个时间没心跳视为离线
@@ -3408,16 +3408,22 @@ export class NetworkRoom {
     };
   }
 
-  /** 惰性 GC 入口：HTTP 与 WebSocket 消息路径都要调，距上次满 5 分钟才真正执行。 */
-  sweep() {
+  /**
+   * 惰性 GC 入口：HTTP 与 WebSocket 消息路径都要调，距上次满 5 分钟才真正执行。
+   *
+   * `keepNodeId`：当前正在接入 / 登记的节点。它可能 last_seen 很旧、旧 socket
+   * 又刚断（纯长连接节点稳态不写库），这一轮清理不能把它当僵尸删掉，否则
+   * 它自己的重连会收到 404 unknown_node。
+   */
+  sweep(keepNodeId = null) {
     // last_sweep 必须从 meta 读回：对象休眠后内存全丢，只留这个字段为 0 的话，
     // 每次唤醒都会白跑一轮 GC（多写一条 meta，也违背容量估算）。
     if (this.lastSweep === 0) this.lastSweep = Number(this.getMeta("last_sweep", 0)) || 0;
     if (Date.now() - this.lastSweep < SWEEP_INTERVAL_MS) return;
-    this.sweepNow();
+    this.sweepNow(Date.now(), keepNodeId);
   }
 
-  sweepNow(now = Date.now()) {
+  sweepNow(now = Date.now(), keepNodeId = null) {
     // 顺序很重要：**先删、最后才写 last_sweep**。
     //
     // 以前第一行就是 `this.lastSweep = now; setMeta("last_sweep", ...)`。只要后面
@@ -3427,14 +3433,26 @@ export class NetworkRoom {
     this.sql.exec("DELETE FROM events WHERE created_at < ?", now - EVENT_TTL_MS);
     this.sql.exec("DELETE FROM nonces WHERE created_at < ?", now - EVENT_TTL_MS);
 
+    // 活跃 socket 的节点（已经被新连接替换掉的 superseded 旧连接不算）
+    const alive = new Set();
+    for (const ws of this.state.getWebSockets?.() ?? []) {
+      const a = this.attachment(ws);
+      if (a.node && !a.superseded) alive.add(a.node);
+    }
+    // 清理前先把在线节点的 last_seen 刷新到现在：纯长连接节点稳态不写库，
+    // last_seen 可能停在注册那一刻（几小时前）；不刷新的话长连接一断，
+    // 下一轮清理就会把它当僵尸删掉（被删的节点重连时报 unknown_node）。
+    for (const nodeId of alive) {
+      this.sql.exec(
+        "UPDATE nodes SET last_seen = ? WHERE node_id = ? AND last_seen < ?",
+        now, nodeId, now,
+      );
+    }
+
     // 僵尸节点：10 分钟没心跳、且当前没有活跃 socket
-    const alive = new Set(
-      (this.state.getWebSockets?.() ?? [])
-        .map((ws) => ws.deserializeAttachment?.()?.node)
-        .filter(Boolean),
-    );
     const stale = this.sql.exec("SELECT node_id FROM nodes WHERE last_seen < ?", now - NODE_TTL_MS).toArray();
     for (const row of stale) {
+      if (row.node_id === keepNodeId) continue;
       if (alive.has(row.node_id)) continue;
       this.sql.exec("DELETE FROM nodes WHERE node_id = ?", row.node_id);
       this.sql.exec("DELETE FROM reservations WHERE node_id = ? AND kind = 'auto'", row.node_id);
@@ -3856,7 +3874,6 @@ export class NetworkRoom {
 
   /** join（needCandidates=false）与 register（true）共用：语义与 legacy 逐字一致。 */
   async handleJoinRegister(request, needCandidates) {
-    this.sweep();
     const network = this.net();
     if (!network) return err(503, "room_unavailable", "这个 DO 还没有网络上下文");
 
@@ -3931,6 +3948,10 @@ export class NetworkRoom {
       trackReplay: false,
     });
     if (bad) return err(403, "bad_signature", bad);
+
+    // 清理放在验签之后，并把正在登记的这个节点排除掉：长连接节点平时不写库，
+    // 重连/重报地址时不能被自己这一轮 sweep 当成僵尸删掉（否则 IP/预留也一起没了）。
+    this.sweep(nodeId);
 
     let others = this.listNodes();
     const existing = others.find((n) => n.node_id === nodeId) ?? null;
@@ -4034,7 +4055,10 @@ export class NetworkRoom {
       existing.nat_type !== record.nat_type ||
       existing.tls_fp !== record.tls_fp ||
       existing.advertise !== record.advertise ||
-      existing.candidates !== record.candidates;
+      existing.candidates !== record.candidates ||
+      // register 本身就是存活证明：last_seen 太旧就顺手写一次
+      // （长连接节点平时靠 sweep / 接入 / 关闭刷新，这里照顾 WS 暂时连不上的节点）
+      Number(existing.last_seen ?? 0) < now - HEARTBEAT_MS;
 
     if (needsWrite) {
       try {
@@ -4195,7 +4219,6 @@ export class NetworkRoom {
    * 比数组的序列化形状好对齐（Rust 与 JS 的数组序列化差异是踩过的坑）。
    */
   async acceptWs(request) {
-    this.sweep();
     const network = this.net();
     if (!network) return err(503, "room_unavailable", "这个 DO 还没有网络上下文");
 
@@ -4220,6 +4243,10 @@ export class NetworkRoom {
     }
 
     const now = Date.now();
+    // 先清理再查节点，但把正在重连的这个节点排除在僵尸清理之外：它可能
+    // last_seen 很旧（纯长连接节点平时不写库）、旧 socket 又刚断，
+    // 不排除的话自己这一轮 sweep 会把它删掉，重连直接收到 404 unknown_node。
+    this.sweep(nodeId);
     const node = this.getNode(nodeId);
     // 节点必须先由 HTTP join/register 登记：公钥在那条记录里
     if (!node) return err(404, "unknown_node", "先 register 再连 WebSocket");
@@ -4245,6 +4272,10 @@ export class NetworkRoom {
     }
 
     const wasOffline = !this.socketIndex().has(nodeId) && now - node.last_seen > OFFLINE_MS;
+
+    // 接入即刷新 last_seen：长连接节点稳态不写库，这里补一次；
+    // 之后即使连接异常断开（没走到 webSocketClose），也还有完整的 NODE_TTL 宽限。
+    this.touchNode(nodeId, now);
 
     // 同一 node 只留一条 socket：旧连接以 4000 关掉。
     // 客户端必须按「连接代次」处理这条码，否则自己的重连会被这条 4000 误停（§5.2）。

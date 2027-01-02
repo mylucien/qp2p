@@ -86,6 +86,13 @@ pub const CHAIN: &[Step] = &[
         tag: "v12",
         new_sqlite_classes: &[],
     },
+    // v13：僵尸清理（sweep）先把在线节点的 last_seen 刷新到现在、排除正在
+    // 重连/登记的节点；WS 接入时刷新 last_seen。避免长连接节点断线重连被
+    // 自己那轮清理删掉（unknown_node）。DO 内逻辑改动，必须推进标签。
+    Step {
+        tag: "v13",
+        new_sqlite_classes: &[],
+    },
 ];
 
 /// 链条上最新的标签。

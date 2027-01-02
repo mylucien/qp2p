@@ -404,6 +404,73 @@ async function run() {
   const bobOffline = bobSock2.res.webSocket.of("event").find((e) => e.type === "peer_offline");
   check("未声明 offline_evt 的 socket 收不到", !bobOffline, bobSock2.res.webSocket.recv);
 
+  console.log("\n10.5 长连接节点断线重连不被僵尸清理误删");
+  const carol = await identity();
+  const cJoin = await join(carol, "carol", ["192.168.18.3:9000"]);
+  check("carol join", cJoin.status === 200 && cJoin.body.ok === true, cJoin.body);
+  const cIp = cJoin.body.node?.virtual_ip;
+  const cRes1 = await openWs(env, token, carol, net, { caps: ["lazy"] });
+  check("carol 长连接建立", cRes1.status === 101, cRes1.status);
+  const cSock1 = room.state.getWebSockets().find((s) => s.deserializeAttachment().node === carol.nodeId);
+  const forceSweepDue = () => {
+    room.setMeta("last_sweep", "0");
+    room.lastSweep = 0;
+  };
+
+  // 纯长连接节点稳态不写库：把 last_seen 压到很久以前，模拟它已经挂了几小时
+  room.sql.exec("UPDATE nodes SET last_seen = 0 WHERE node_id = ?", carol.nodeId);
+  forceSweepDue();
+  room.sweepNow();
+  const cRowAfterSweep = room.getNode(carol.nodeId);
+  check(
+    "清理前刷新在线节点的 last_seen",
+    !!cRowAfterSweep && Date.now() - cRowAfterSweep.last_seen < 5000,
+    cRowAfterSweep?.last_seen,
+  );
+
+  // 异常断开（socket 直接从列表消失、不走 webSocketClose），last_seen 又很旧：
+  // 下一轮 sweep 不能把正在重连的节点删掉（否则重连 404 unknown_node）。
+  room.sql.exec("UPDATE nodes SET last_seen = 0 WHERE node_id = ?", carol.nodeId);
+  room.state.dropSocket(cSock1);
+  forceSweepDue();
+  const cRes2 = await openWs(env, token, carol, net, { caps: ["lazy"] });
+  check("旧 last_seen 的节点重连成功（不是 404）", cRes2.status === 101, cRes2.status);
+  const cRow2 = room.getNode(carol.nodeId);
+  check("重连后节点还在且地址不变", !!cRow2 && cRow2.virtual_ip === cIp, cRow2?.virtual_ip);
+  check("接入时刷新 last_seen", !!cRow2 && Date.now() - cRow2.last_seen < 5000, cRow2?.last_seen);
+
+  // HTTP join/register 同样不能因为 last_seen 旧就删掉正在登记的节点
+  const cSock2 = room.state.getWebSockets().find((s) => s.deserializeAttachment().node === carol.nodeId);
+  room.sql.exec("UPDATE nodes SET last_seen = 0 WHERE node_id = ?", carol.nodeId);
+  room.state.dropSocket(cSock2);
+  forceSweepDue();
+  const cReJoin = await join(carol, "carol", ["192.168.18.3:9000"]);
+  check("登记时不被自己这轮 sweep 删掉", cReJoin.status === 200 && cReJoin.body.ok === true, cReJoin.body);
+  const cRow3 = room.getNode(carol.nodeId);
+  check(
+    "登记后地址不变且 last_seen 已刷新",
+    !!cRow3 && cRow3.virtual_ip === cIp && Date.now() - cRow3.last_seen < 5000,
+    { ip: cRow3?.virtual_ip, seen: cRow3?.last_seen },
+  );
+
+  // lazy 连接的 update 也能更新候选并反映到撮合结果（端口变化走 WS，不走 HTTP）
+  const cRes3 = await openWs(env, token, carol, net, { caps: ["lazy"] });
+  check("carol 重连成功", cRes3.status === 101, cRes3.status);
+  const cSock3 = room.state.getWebSockets().find((s) => s.deserializeAttachment().node === carol.nodeId);
+  const wsCands = ["203.0.113.9:41000", "192.168.18.3:9000"];
+  await room.webSocketMessage(cSock3, JSON.stringify({ t: "update", candidates: wsCands }));
+  check(
+    "lazy 节点的 update 也写进 attachment",
+    JSON.stringify(cSock3.deserializeAttachment().candidates) === JSON.stringify(wsCands),
+    cSock3.deserializeAttachment().candidates,
+  );
+  const mkRes = room.matchmake(alice.nodeId, carol.nodeId, { commit: false });
+  check(
+    "撮合拿到 update 后的新候选",
+    mkRes.ok === true && JSON.stringify(mkRes.reply?.target_candidates) === JSON.stringify(wsCands),
+    mkRes,
+  );
+
   console.log("\n11. 踢人：先给原因再关");
   const resG = await openWs(env, token, bob, net);
   const serverG = room.state.getWebSockets().find((s) => s.deserializeAttachment().node === bob.nodeId);

@@ -140,6 +140,9 @@ pub(crate) enum WsFeed {
     },
     /// 连接坏了或握不上手，附带原因；任务自己会按退避重连。
     Down(String),
+    /// 服务端不认这个节点（HTTP 404 unknown_node）：一般是节点被当成僵尸清掉了。
+    /// 主循环收到后应立刻重新 register，而不是等下一次定时/换映射重报。
+    UnknownNode(String),
     /// 服务端明确说"没有 Durable Object"（HTTP 501）：一次就该降级，
     /// 不用等失败次数攒够。
     Unsupported(String),
@@ -261,17 +264,24 @@ async fn ws_feed(
             }
             Err(e) => {
                 let text = format!("{e:#}");
-                if let Some(rejected) = e.downcast_ref::<HandshakeRejected>() {
-                    if rejected.is_auth_failure() {
+                let rejected = e.downcast_ref::<HandshakeRejected>();
+                if let Some(r) = rejected {
+                    if r.is_auth_failure() {
                         let _ = tx.try_send(WsFeed::Fatal(text));
                         return;
                     }
-                    if rejected.is_unsupported() {
+                    if r.is_unsupported() {
                         let _ = tx.try_send(WsFeed::Unsupported(text));
                         return;
                     }
                 }
-                let _ = tx.try_send(WsFeed::Down(text));
+                // 404 unknown_node 单独通知主循环去重新 register；其它失败仍按 Down 处理。
+                // 两者都会让本任务按退避（1 → 60 秒）继续重连。
+                if rejected.is_some_and(|r| r.is_unknown_node()) {
+                    let _ = tx.try_send(WsFeed::UnknownNode(text));
+                } else {
+                    let _ = tx.try_send(WsFeed::Down(text));
+                }
                 if tx.is_closed() {
                     return;
                 }
@@ -1056,6 +1066,25 @@ impl Session {
                                 } else {
                                     tracing::debug!("[session] WS 断开：{message}");
                                 }
+                            }
+                            WsFeed::UnknownNode(message) => {
+                                // 服务端不认这个节点：立刻重新 register（不等下一次定时重报）
+                                if ws_up {
+                                    ws_up = false;
+                                    tracing::info!(
+                                        "[session] 信令长连接断开（{message}），重新登记"
+                                    );
+                                    self.notify.say(&format!(
+                                        "⚠ 信令长连接断开（{message}），正在自动重连"
+                                    ));
+                                    self.notify.say(
+                                        "  断开期间本节点只能主动连出去，对端无法唤醒它。直连不受影响。",
+                                    );
+                                } else {
+                                    tracing::debug!("[session] WS 断开（unknown_node）：{message}");
+                                }
+                                ws_failure = Some(message);
+                                need_register = true;
                             }
                             WsFeed::Unsupported(message) => {
                                 ws_unsupported = true;
